@@ -38,6 +38,10 @@ public:
     bool hasHover() const { return hover_.set; }
     Spawn hover() const { return hover_; }
     bool interacted() const { return interacted_; }   // the rider has rotated / zoomed the map
+    // A curated route drawn over the map as a glowing path, with pins (start, KOM, sprint...)
+    struct Pin { int road = -1, idx = 0; Color color{255, 255, 255, 255}; std::string label; };
+    struct Highlight { std::vector<int> roads; Color color{255, 90, 40, 255}; std::vector<Pin> pins; };
+    void setHighlight(const Highlight* h) { if (h) { hl_ = *h; hlOn_ = true; } else hlOn_ = false; }
 
     struct Cpu;   // built off-thread
 private:
@@ -67,4 +71,6 @@ private:
     float camMetresPerPx_ = 10;
     float anim_ = 0;
     bool interacted_ = false;
+    Highlight hl_;
+    bool hlOn_ = false;
 };

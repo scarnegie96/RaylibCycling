@@ -952,9 +952,9 @@ void Renderer::drawRider(const Matrix& base, const SceneState& s, bool ghost, bo
         drawLimb(tip, ped, 0.006f, base, metal, sp, 0.3f, 0.8f);
         drawPart(cube_, MatrixMultiply(MatrixScale(0.068f, 0.012f, 0.075f), MatrixTranslate(ped.x + sx * 0.03f, ped.y - 0.002f, ped.z)), base, {30, 30, 34, 255}, 0.5f, 0.4f, sp);
     }
-    // ---- the rider: skinned human posed on the bike
+    // ---- the rider: neutral-pose proportional male body (body::Body) skinned on the bike
+    if (!ghost && greyReady_) { drawGrey(base, sp); return; }
     RiderRig& rig = ghost ? ghostRig_ : rig_;
-    if (!ghost && greyOn_ && greyReady_) { drawGrey(base, sp); return; }
     if (sp) DrawMesh(rig.mesh(), depthMat_, base);
     else {
         auto lin = [](Color c) { return Vector3{c.r / 255.f, c.g / 255.f, c.b / 255.f}; };
@@ -978,26 +978,54 @@ void Renderer::drawRider(const Matrix& base, const SceneState& s, bool ghost, bo
     }
 }
 
-// ------------------------------------------------------------------ greybox rider
+// ------------------------------------------------------------------ proportional male rider (body::Body)
 void Renderer::poseGrey(const SceneState& s) {
     if (!greyReady_) {
         if (!greyFuture_.valid() || greyFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
         grey_ = greyFuture_.get();
         const body::Mesh& M = grey_.mesh;
+        const float H = grey_.params.height;
         greyMesh_ = Mesh{};
         greyMesh_.vertexCount = int(M.pos.size());
         greyMesh_.triangleCount = int(M.idx.size() / 3);
         greyMesh_.vertices = (float*)MemAlloc(greyMesh_.vertexCount * 3 * sizeof(float));
         greyMesh_.normals = (float*)MemAlloc(greyMesh_.vertexCount * 3 * sizeof(float));
         greyMesh_.texcoords = (float*)MemAlloc(greyMesh_.vertexCount * 2 * sizeof(float));
+        greyMesh_.colors = (unsigned char*)MemAlloc(greyMesh_.vertexCount * 4);
         greyMesh_.indices = (unsigned short*)MemAlloc(M.idx.size() * sizeof(unsigned short));
         std::memcpy(greyMesh_.vertices, M.pos.data(), M.pos.size() * sizeof(body::V3));
         std::memcpy(greyMesh_.normals, M.nrm.data(), M.nrm.size() * sizeof(body::V3));
+        // Assign cycling kit regions from the neutral A-pose bind mesh (0=Jersey,1=Accent,2=Shorts,3=Skin,4=Shoe,5=Sock,6=Glove)
+        for (size_t i = 0; i < M.pos.size(); ++i) {
+            const body::V3& bp = M.pos[i];
+            int b = M.bones[i][0];
+            unsigned char reg = 3; // Skin default
+            if (b == body::FootL || b == body::FootR || b == body::ToesL || b == body::ToesR) reg = 4; // Shoe
+            else if (b == body::HandL || b == body::HandR || b == body::FingersL || b == body::FingersR || b == body::ThumbL || b == body::ThumbR) reg = 6; // Glove
+            else if (b == body::ShinL || b == body::ShinR) reg = bp.y < 0.145f * H ? 5 : 3; // Sock below mid-calf
+            else if (b == body::ThighL || b == body::ThighR) reg = bp.y > 0.34f * H ? 2 : 3; // Bib shorts to lower thigh
+            else if (b == body::Pelvis) reg = 2; // Shorts
+            else if (b == body::Spine || b == body::Chest || b == body::ClavicleL || b == body::ClavicleR) {
+                if (bp.y < 0.56f * H) reg = 2;
+                else if (bp.y > 0.72f * H && bp.y < 0.76f * H) reg = 1; // Chest accent stripe
+                else reg = 0; // Jersey
+            } else if (b == body::UpperArmL || b == body::UpperArmR) {
+                const auto& ua = grey_.skeleton.bones[b];
+                float along = body::dot(bp - ua.head, body::norm(ua.tail - ua.head)) / std::max(0.01f, ua.length);
+                reg = along < 0.62f ? (along > 0.52f ? 1 : 0) : 3; // Short-sleeve jersey with cuff accent
+            }
+            greyMesh_.colors[i * 4 + 0] = reg;
+            greyMesh_.colors[i * 4 + 1] = 255;
+            greyMesh_.colors[i * 4 + 2] = 255;
+            greyMesh_.colors[i * 4 + 3] = 255;
+            greyMesh_.texcoords[i * 2 + 0] = bp.x * 2.f + 0.5f;
+            greyMesh_.texcoords[i * 2 + 1] = bp.y / H;
+        }
         for (size_t i = 0; i < M.idx.size(); ++i) greyMesh_.indices[i] = (unsigned short)M.idx[i];
         UploadMesh(&greyMesh_, true);
         greyReady_ = true;
     }
-    // the same bike geometry the kitted rider and drawRider use
+    // the same bike geometry drawRider uses
     body::anim::Bike bk;
     bk.crank = float(s.crankAngle);
     bk.seat = {0, 0.93f, -0.19f};
@@ -1020,8 +1048,22 @@ void Renderer::poseGrey(const SceneState& s) {
 }
 
 void Renderer::drawGrey(const Matrix& base, bool sp) {
-    drawPart(greyMesh_, MatrixIdentity(), base, {132, 133, 138, 255}, 0.75f, 0.15f, sp);
-    // the helmet stays: it rides on the head bone
+    if (sp) {
+        DrawMesh(greyMesh_, depthMat_, base);
+    } else if (!greyOn_) {
+        // Pure neutral mannequin mode (toggled with B)
+        drawPart(greyMesh_, MatrixIdentity(), base, {142, 144, 150, 255}, 0.72f, 0.12f, false);
+    } else {
+        auto lin = [](Color c) { return Vector3{c.r / 255.f, c.g / 255.f, c.b / 255.f}; };
+        setV3(kitSh_, "kitJersey", lin(Color{214, 40, 36, 255}));
+        setV3(kitSh_, "kitAccent", lin(Color{245, 245, 245, 255}));
+        setV3(kitSh_, "kitShorts", lin(Color{22, 22, 26, 255}));
+        setV3(kitSh_, "kitSkin", lin(Color{222, 174, 142, 255}));
+        setV3(kitSh_, "kitShoe", lin(Color{242, 242, 242, 255}));
+        setF(kitSh_, "ghost", 0.f);
+        DrawMesh(greyMesh_, kitMat_, base);
+    }
+    // Helmet + sunglasses ride cleanly on the Head bone
     const body::BoneRest& hr = grey_.skeleton.bones[body::Head];
     body::Quat dq = body::qmul(greyG_.rot[body::Head], body::qconj(hr.rot));
     body::V3 ax;
@@ -1034,6 +1076,12 @@ void Renderer::drawGrey(const Matrix& base, bool sp) {
     Matrix helm = MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixScale(0.065f * H, 0.05f * H, 0.085f * H), MatrixRotateX(-0.12f)),
                                                 MatrixTranslate(0, top - 0.055f * H, -0.012f * H)), headM);
     drawPart(sphere_, helm, base, {248, 248, 248, 255}, 0.3f, 0.6f, sp);
+    if (!sp && greyOn_) {
+        Matrix vent = MatrixMultiply(MatrixMultiply(MatrixScale(0.066f * H, 0.017f * H, 0.072f * H), MatrixTranslate(0, top - 0.025f * H, -0.016f * H)), headM);
+        drawPart(sphere_, vent, base, {214, 40, 36, 255}, 0.3f, 0.6f, false);
+        Matrix glasses = MatrixMultiply(MatrixMultiply(MatrixScale(0.050f * H, 0.014f * H, 0.018f * H), MatrixTranslate(0, top - 0.068f * H, 0.052f * H)), headM);
+        drawPart(sphere_, glasses, base, {12, 12, 16, 255}, 0.05f, 1.2f, false);
+    }
 }
 
 // ------------------------------------------------------------------ shadows

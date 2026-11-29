@@ -16,7 +16,8 @@
 using namespace ui;
 
 namespace {
-const char* CLIMATE_NAMES[4] = {"Any climate", "Temperate", "Desert", "Cold"};
+const char* CLIMATE_NAMES[6] = {"Island mix", "Temperate", "Desert", "Alpine", "Mediterranean", "Tropical"};
+const char* LAND_NAMES[3] = {"Island", "Archipelago", "Region"};
 const int SIZES[2] = {5, 10};
 
 const char* compass(float dx, float dz) {
@@ -26,8 +27,8 @@ const char* compass(float dx, float dz) {
     int i = int(std::lround(a / (PI / 4))) & 7;
     return names[i];
 }
-std::string mapKey(uint32_t seed, int km, int climate) {   // same form as App::requestMap's
-    return std::to_string(seed) + "_" + std::to_string(km) + "km_c" + std::to_string(climate);
+std::string mapKey(uint32_t seed, int km, int climate, int topology) {   // same form as App::requestMap's
+    return std::to_string(seed) + "_" + std::to_string(km) + "km_c" + std::to_string(climate) + "_t" + std::to_string(topology);
 }
 
 // "In Highfield" / "Minor road near Highfield"
@@ -58,6 +59,14 @@ void App::defaultSpawn() {
     auto m = mapIfReady();
     if (!m || m->nodes.empty()) return;
     const wmap::Map& M = *m;
+    // a chosen curated route starts at its own start
+    if (prefs_.mapRoute >= 0 && prefs_.mapRoute < int(M.routes.size()) && !M.routes[prefs_.mapRoute].roads.empty()) {
+        const auto& rt = M.routes[prefs_.mapRoute];
+        const auto& R0 = M.roads[rt.roads.front()];
+        const int n = int(R0.pts.size());
+        spawn_ = MapPreview::Spawn{true, rt.roads.front(), rt.fwd.front() ? std::min(2, n - 1) : std::max(0, n - 3), rt.fwd.front() != 0};
+        return;
+    }
     // the biggest place near the middle with a way through it
     int best = -1;
     float bs = 1e30f;
@@ -118,26 +127,20 @@ void App::drawWorldOptions(float x, float& y, float w) {
     int sz = segmented({x, y, w, 36}, {"5 km", "10 km", "20 km"}, cur);
     if (sz >= 0 && WSIZES[sz] != prefs_.mapSizeKm) { prefs_.mapSizeKm = WSIZES[sz]; changed = true; }
     y += 46;
+    // generated worlds are islands (archipelagos and regions stay reachable through saved worlds)
+    if (prefs_.mapTopology != 0) { prefs_.mapTopology = 0; changed = true; }
     text("Climate", x, y, F::Small, DIM);
     y += 22;
-    int cl = segmented({x, y, w, 36}, {"Any", "Temperate", "Desert", "Cold"}, std::clamp(prefs_.mapClimate, 0, 3));
-    if (cl >= 0 && cl != prefs_.mapClimate) { prefs_.mapClimate = cl; changed = true; }
-    y += 46;
-    constexpr int MAX_SEED = 999999;
-    int d = 0;
-    if (stepper({x, y, w - 148, 36}, "Seed", "#" + std::to_string(prefs_.mapSeed), &d, 64)) {
-        prefs_.mapSeed = (prefs_.mapSeed - 1 + d + MAX_SEED) % MAX_SEED + 1;
-        changed = true;
+    {
+        int curC = std::clamp(prefs_.mapClimate, 0, 5);
+        int c1 = segmented({x, y, w, 34}, {"Island mix", "Temperate", "Desert"}, curC < 3 ? curC : -1);
+        int c2 = segmented({x, y + 40, w, 34}, {"Alpine", "Mediterr.", "Tropical"}, curC >= 3 ? curC - 3 : -1);
+        int cl = c1 >= 0 ? c1 : (c2 >= 0 ? c2 + 3 : -1);
+        if (cl >= 0 && cl != prefs_.mapClimate) { prefs_.mapClimate = cl; changed = true; }
     }
-    if (button({x + w - 136, y, 136, 36}, "Surprise me")) {
-        std::mt19937 rng(std::random_device{}());
-        prefs_.mapSeed = int(rng() % MAX_SEED) + 1;
-        changed = true;
-    }
-    y += 46;
-    drawSaveWorldButton({x, y, w, 36});
-    y += 46;
+    y += 88;
     if (changed) {
+        prefs_.mapRoute = -1;   // a different world: its own routes
         requestMap();
         store::save(prof_, prefs_);
     }
@@ -148,19 +151,12 @@ void App::drawWorldPicker(Rectangle R) {
     panel(R, ui::PANEL);
     requestMap();   // no-op when this map is already built / being built
     float x = R.x + 22, y = R.y + 18, w = R.width - 44;
-    const char* clim = CLIMATE_NAMES[std::clamp(prefs_.mapClimate, 0, 3)];
+    const char* clim = CLIMATE_NAMES[std::clamp(prefs_.mapClimate, 0, 5)];
     std::string title = "Generated world";
     if (prefs_.freeWorld == 2)
         if (auto* sw = savedWorldFor(uint32_t(prefs_.mapSeed), prefs_.mapSizeKm, prefs_.mapClimate)) title = sw->name;
     text(title, x, y, F::Title, TEXT, 28);
-    // the map's identity as chips on the right of the title
-    {
-        char b[64];
-        std::snprintf(b, sizeof b, "Map #%d  \xC2\xB7  %d km  \xC2\xB7  %s", prefs_.mapSeed, prefs_.mapSizeKm, clim);
-        float cw = measure(b, F::Small).x + 24;
-        DrawRectangleRounded({x + w - cw, y + 4, cw, 28}, 1, 8, ui::accentA(26));
-        text(b, x + w - cw + 12, y + 11, F::Small, ACCENT);
-    }
+    drawSaveWorldButton({x + w - 196, y - 2, 196, 36});
     y += 42;
     auto m = mapIfReady();
     char b[240];
@@ -170,7 +166,8 @@ void App::drawWorldPicker(Rectangle R) {
         int rivers = 0;
         for (const auto& rv : m->rivers) if (!rv.dry) ++rivers;
         auto n = [](size_t k, const char* one, const char* many) { return std::to_string(k) + " " + (k == 1 ? one : many); };
-        std::string line = n(m->towns.size(), "place", "places") + "  \xC2\xB7  " + std::to_string(int(std::lround(roadKm))) + " km of road  \xC2\xB7  " +
+        std::string line = std::to_string(prefs_.mapSizeKm) + " km " + LAND_NAMES[std::clamp(m->params.topology, 0, 2)] + ", " + clim + "  \xC2\xB7  " +
+                           n(m->towns.size(), "place", "places") + "  \xC2\xB7  " + std::to_string(int(std::lround(roadKm))) + " km of road  \xC2\xB7  " +
                            n(m->bridges.size(), "bridge", "bridges") + "  \xC2\xB7  " + n(m->tunnels.size(), "tunnel", "tunnels") + "  \xC2\xB7  " +
                            n(size_t(rivers), "river", "rivers") + "  \xC2\xB7  " + n(m->lakes.size(), "lake", "lakes");
         std::snprintf(b, sizeof b, "%s", line.c_str());
@@ -198,7 +195,7 @@ void App::drawWorldPicker(Rectangle R) {
         mapPreview_.setMap(m);
         if (spawnKey_ != mapFor_) {
             spawnKey_ = mapFor_;
-            bool fromSaved = pendingStart_ && mapKey(pendingStart_->seed, pendingStart_->sizeKm, pendingStart_->climate) == mapFor_ && resolveStart(*m, *pendingStart_);
+            bool fromSaved = pendingStart_ && mapKey(pendingStart_->seed, pendingStart_->sizeKm, pendingStart_->climate, pendingStart_->topology) == mapFor_ && resolveStart(*m, *pendingStart_);
             if (!fromSaved) defaultSpawn();
             pendingStart_.reset();
             mapPreview_.resetView();
@@ -210,12 +207,21 @@ void App::drawWorldPicker(Rectangle R) {
             const Item items[] = {{"Main road", {255, 210, 92, 255}, {70, 62, 50, 255}, false}, {"Minor road", {252, 252, 250, 255}, {78, 82, 92, 255}, false},
                                   {"Bridge", {252, 252, 250, 255}, {214, 112, 52, 255}, false}, {"Tunnel", {120, 124, 132, 255}, {120, 124, 132, 0}, false},
                                   {"Town", {200, 86, 64, 255}, {200, 86, 64, 255}, true}};
+            ui::beginScissor(V);
+            // only as many legend entries as fit beside the reset button
+            int nItems = 5;
             float lw = 24;
-            for (const auto& it : items) lw += 30 + measure(it.label, F::Small, 13).x;
+            for (;;) {
+                lw = 24;
+                for (int q = 0; q < nItems; ++q) lw += 30 + measure(items[q == nItems - 1 && nItems < 5 ? 4 : q].label, F::Small, 13).x;
+                if (lw + 140 <= V.width || nItems <= 2) break;
+                --nItems;
+            }
             Rectangle lg{V.x + 12, V.y + 12, lw - 12, 30};
             DrawRectangleRounded(lg, 1, 8, Color{255, 255, 255, 228});
             float lx = lg.x + 12;
-            for (const auto& it : items) {
+            for (int q = 0; q < nItems; ++q) {
+                const Item& it = items[q == nItems - 1 && nItems < 5 ? 4 : q];
                 if (it.dot) DrawCircleV({lx + 7, lg.y + 15}, 5, it.fill);
                 else {
                     DrawRectangleRounded({lx - 1, lg.y + 11, 18, 8}, 1, 4, it.edge);
@@ -231,11 +237,35 @@ void App::drawWorldPicker(Rectangle R) {
             hintA = mapPreview_.interacted() ? std::max(0.f, hintA - GetFrameTime() * 0.6f) : 1.f;
             const char* hint = "Drag to rotate  \xC2\xB7  scroll to zoom  \xC2\xB7  right-drag to move  \xC2\xB7  click a road to start there";
             Vector2 hm = measure(hint, F::Small, 13);
+            const float room = V.width - 24 - (prefs_.freeWorld == 1 ? 300.f : 0.f);   // (the seed bar sits bottom right)
+            if (hm.x + 24 > room) { hint = "Drag to rotate  \xC2\xB7  click a road to start there"; hm = measure(hint, F::Small, 13); }
+            if (hm.x + 24 > room) { hint = "Click a road to start there"; hm = measure(hint, F::Small, 13); }
             Rectangle hb{V.x + 12, V.y + V.height - 40, hm.x + 24, 28};
             if (hintA > 0.01f) {
                 DrawRectangleRounded(hb, 1, 8, Fade(Color{255, 255, 255, 215}, hintA));
                 text(hint, hb.x + 12, hb.y + 7, F::Small, Fade(DIM, hintA), 13);
             }
+            EndScissorMode();
+        }
+    }
+    // the seed, bottom right of the map: step through worlds or roll a new one
+    if (prefs_.freeWorld == 1) {
+        constexpr int MAX_SEED = 999999;
+        const float bh = 32, sw = 92, sbw = 118;
+        Rectangle bar{V.x + V.width - 12 - (bh * 2 + sw + sbw + 22), V.y + V.height - 12 - bh - 8, bh * 2 + sw + sbw + 22, bh + 8};
+        DrawRectangleRounded(bar, 1, 10, Color{255, 255, 255, 232});
+        float bx = bar.x + 4, by = bar.y + 4;
+        int d = 0;
+        if (button({bx, by, bh, bh}, "-", false, true, 18)) d = IsKeyDown(KEY_LEFT_SHIFT) ? -10 : -1;
+        textCentered("#" + std::to_string(prefs_.mapSeed), {bx + bh, by, sw, bh}, F::Body, TEXT, 16);
+        if (button({bx + bh + sw, by, bh, bh}, "+", false, true, 18)) d = IsKeyDown(KEY_LEFT_SHIFT) ? 10 : 1;
+        bool roll = button({bx + bh * 2 + sw + 10, by, sbw, bh}, "Surprise me", false, true, 14);
+        if (d || roll) {
+            if (roll) prefs_.mapSeed = int(std::mt19937(std::random_device{}())() % MAX_SEED) + 1;
+            else prefs_.mapSeed = (prefs_.mapSeed - 1 + d + MAX_SEED) % MAX_SEED + 1;
+            prefs_.mapRoute = -1;   // a different world: its own routes
+            requestMap();
+            store::save(prof_, prefs_);
         }
     }
 
@@ -260,15 +290,169 @@ void App::drawWorldPicker(Rectangle R) {
     }
 }
 
+// ---- the curated routes of this world (Endless Watopia): list, hover highlight, pick
+namespace {
+struct RouteLook { std::vector<float> spark; float minE = 0, maxE = 1; };
+RouteLook routeLook(const wmap::Map& M, const wmap::WorldRoute& rt) {
+    RouteLook L;
+    std::vector<float> d, y;
+    float acc = 0;
+    for (size_t k = 0; k < rt.roads.size(); ++k) {
+        const auto& P = M.roads[rt.roads[k]].pts;
+        const int n = int(P.size());
+        for (int q = 0; q < n; q += 4) {
+            const auto& p = P[rt.fwd[k] ? q : n - 1 - q];
+            if (!d.empty()) acc += 20.f;
+            d.push_back(acc);
+            y.push_back(p.y);
+        }
+    }
+    if (y.empty()) return L;
+    L.minE = *std::min_element(y.begin(), y.end());
+    L.maxE = std::max(L.minE + 20.f, *std::max_element(y.begin(), y.end()));
+    const int S = 48;
+    for (int i = 0; i < S; ++i) L.spark.push_back(y[std::min(y.size() - 1, size_t(float(i) / (S - 1) * (y.size() - 1)))]);
+    return L;
+}
+Color archetypeColor(int a) {
+    static const Color C[6] = {{14, 165, 233, 255}, {99, 102, 241, 255}, {34, 197, 94, 255}, {217, 160, 72, 255}, {232, 64, 48, 255}, {168, 85, 247, 255}};
+    return C[std::clamp(a, 0, 5)];
+}
+Color segmentColor(int k) {
+    switch (k) {
+        case wmap::SegKom: return {226, 62, 52, 255};      // red-orange
+        case wmap::SegSprint: return {20, 184, 212, 255};  // electric cyan
+        case wmap::SegGravel: return {222, 160, 60, 255};  // warm amber
+        case wmap::SegCobble: return {150, 116, 92, 255};
+        default: return {16, 160, 96, 255};                // emerald: start / finish, laps
+    }
+}
+}  // namespace
+
+std::string App::worldKey(const wmap::Map& M) const {
+    char b[96];
+    std::snprintf(b, sizeof b, "%u_%dkm_c%d_t%d_v%d", M.params.seed, int(std::lround(M.params.size / 1024.f)), M.params.climate, M.params.topology, wmap::VERSION);
+    return b;
+}
+
+void App::highlightRoute(const wmap::Map& M, int idx) {
+    if (idx < 0 || idx >= int(M.routes.size())) { mapPreview_.setHighlight(nullptr); return; }
+    const auto& rt = M.routes[idx];
+    MapPreview::Highlight h;
+    h.roads = rt.roads;
+    h.color = archetypeColor(rt.archetype);
+    if (!rt.roads.empty()) {
+        const auto& R0 = M.roads[rt.roads.front()];
+        h.pins.push_back({rt.roads.front(), rt.fwd.front() ? 0 : int(R0.pts.size()) - 1, segmentColor(-1), "START"});
+    }
+    for (int sid : rt.segmentIds) {
+        if (sid < 0 || sid >= int(M.segments.size())) continue;
+        const auto& g = M.segments[sid];
+        if (g.kind == wmap::SegLap || g.roads.empty()) continue;
+        static const char* K[5] = {"SPRINT", "KOM", "GRAVEL", "COBBLES", "LAP"};
+        h.pins.push_back({g.roads.front(), g.startPt, segmentColor(g.kind), K[g.kind]});
+    }
+    mapPreview_.setHighlight(&h);
+}
+
+void App::drawRouteList(Rectangle L, const wmap::Map& M) {
+    DrawRectangleRounded(L, 14 * 2 / std::min(L.width, L.height), 16, ui::PANEL2);
+    float x = L.x + 14, y = L.y + 12, w = L.width - 28;
+    text("Routes", x, y, F::Body, TEXT, 18);
+    text("from " + (M.towns.empty() ? std::string("the hub") : M.towns[0].name), x + 72, y + 3, F::Small, DIM, 13);
+    y += 30;
+    static std::string lookKey;
+    static std::vector<RouteLook> looks;
+    static std::vector<int> done;
+    const std::string key = worldKey(M);
+    if (lookKey != key) {
+        lookKey = key;
+        looks.clear();
+        done.clear();
+        for (const auto& rt : M.routes) {
+            looks.push_back(routeLook(M, rt));
+            done.push_back(db_.routeDone(key, rt.id) ? 1 : 0);
+        }
+    }
+    int hover = -2;
+    const float rowH = 58;
+    auto row = [&](int i, Rectangle b) {
+        bool sel = prefs_.mapRoute == i;
+        bool h = hovered(b);
+        if (h) hover = i;
+        DrawRectangleRounded(b, 0.2f, 8, sel ? ui::accentA(36) : h ? ui::HOVER : ui::PANEL);
+        if (sel) DrawRectangleRoundedLinesEx(b, 0.2f, 8, 1.5f, ACCENT);
+        if (h && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+            prefs_.mapRoute = i;
+            if (i >= 0 && i < int(M.routes.size()) && !M.routes[i].roads.empty()) {   // the start pin goes to the route's start
+                const auto& rt = M.routes[i];
+                const auto& R0 = M.roads[rt.roads.front()];
+                const int n = int(R0.pts.size());
+                spawn_ = MapPreview::Spawn{true, rt.roads.front(), rt.fwd.front() ? std::min(2, n - 1) : std::max(0, n - 3), rt.fwd.front() != 0};
+            }
+            store::save(prof_, prefs_);
+            sfx::play(sfx::StepChange);
+        }
+        if (i < 0) {
+            text("Free roam", b.x + 12, b.y + 9, F::Body, TEXT, 16);
+            text("Pick any road  \xC2\xB7  choose at every junction", b.x + 12, b.y + 32, F::Small, DIM, 12);
+            return;
+        }
+        const auto& rt = M.routes[i];
+        Color ac = archetypeColor(rt.archetype);
+        DrawRectangleRounded({b.x + 6, b.y + 9, 4, b.height - 18}, 1, 4, ac);
+        std::string nm = rt.name;
+        while (nm.size() > 4 && measure(nm, F::Body, 15).x > b.width - 120) nm = nm.substr(0, nm.size() - 2);
+        if (nm != rt.name) nm += "\xE2\x80\xA6";
+        text(nm, b.x + 16, b.y + 7, F::Body, TEXT, 15);
+        if (i < int(done.size()) && done[i]) text("\xE2\x9C\x93", b.x + b.width - 22, b.y + 6, F::Body, ACCENT, 15);
+        char s[96];
+        std::snprintf(s, sizeof s, "%.1f km  \xC2\xB7  +%.0f m", rt.distanceM / 1000.f, rt.gainM);
+        text(s, b.x + 16, b.y + 28, F::Small, DIM, 12);
+        // difficulty pips
+        for (int q = 0; q < 5; ++q) DrawCircleV({b.x + 18 + q * 9.f, b.y + 48}, 3, q < int(rt.difficulty) ? ac : ui::LINE);
+        // surface bar: paved / unpaved
+        Rectangle sb{b.x + 66, b.y + 45, 46, 6};
+        DrawRectangleRounded(sb, 1, 4, Color{214, 168, 98, 255});
+        DrawRectangleRounded({sb.x, sb.y, sb.width * std::clamp(rt.asphaltFrac, 0.f, 1.f), sb.height}, 1, 4, Color{88, 96, 110, 255});
+        // elevation sparkline
+        if (i < int(looks.size()) && looks[i].spark.size() > 1) {
+            const auto& lk = looks[i];
+            Rectangle sp{b.x + b.width - 104, b.y + 28, 92, 24};
+            for (size_t q = 1; q < lk.spark.size(); ++q) {
+                float x0 = sp.x + sp.width * (q - 1) / (lk.spark.size() - 1), x1 = sp.x + sp.width * q / (lk.spark.size() - 1);
+                float y0 = sp.y + sp.height * (1 - (lk.spark[q - 1] - lk.minE) / (lk.maxE - lk.minE));
+                float y1 = sp.y + sp.height * (1 - (lk.spark[q] - lk.minE) / (lk.maxE - lk.minE));
+                DrawTriangle({x0, y0}, {x0, sp.y + sp.height}, {x1, y1}, Fade(ac, 0.22f));
+                DrawTriangle({x1, y1}, {x0, sp.y + sp.height}, {x1, sp.y + sp.height}, Fade(ac, 0.22f));
+                DrawLineEx({x0, y0}, {x1, y1}, 1.5f, ac);
+            }
+        }
+    };
+    static float scroll = 0;
+    Rectangle area{L.x + 8, y, L.width - 16, L.y + L.height - y - 10};
+    const float total = (M.routes.size() + 1) * (rowH + 6);
+    scrollUpdate(area, scroll, total);
+    ui::beginScissor(area);
+    for (int i = -1; i < int(M.routes.size()); ++i) {
+        Rectangle b{area.x, area.y + (i + 1) * (rowH + 6) - scroll, area.width - 6, rowH};
+        if (b.y + rowH < area.y || b.y > area.y + area.height) continue;
+        row(i, b);
+    }
+    EndScissorMode();
+    scrollBar(area, scroll, total);
+    highlightRoute(M, hover >= -1 ? hover : prefs_.mapRoute);
+}
+
 // ====================================================================== saved worlds
 std::vector<store::SavedWorld>& App::savedWorlds() {
     if (!savedWorldsLoaded_) { savedWorlds_ = store::loadSavedWorlds(); savedWorldsLoaded_ = true; }
     return savedWorlds_;
 }
 
-store::SavedWorld* App::savedWorldFor(uint32_t seed, int km, int climate) {
+store::SavedWorld* App::savedWorldFor(uint32_t seed, int km, int climate, int topology) {
     for (auto& w : savedWorlds())
-        if (w.seed == seed && w.sizeKm == km && w.climate == climate) return &w;
+        if (w.seed == seed && w.sizeKm == km && w.climate == climate && w.topology == topology) return &w;
     return nullptr;
 }
 
@@ -293,7 +477,7 @@ App::MapStart App::pickedStart(const wmap::Map& M) const {
 bool App::saveWorld(const wmap::Map& M, const MapStart& st) {
     auto& list = savedWorlds();
     const int km = int(std::lround(M.params.size / 1024.f));
-    store::SavedWorld* w = savedWorldFor(M.params.seed, km, M.params.climate);
+    store::SavedWorld* w = savedWorldFor(M.params.seed, km, M.params.climate, M.params.topology);
     bool fresh = !w;
     if (fresh) {
         list.push_back({});
@@ -302,6 +486,7 @@ bool App::saveWorld(const wmap::Map& M, const MapStart& st) {
         w->seed = M.params.seed;
         w->sizeKm = km;
         w->climate = M.params.climate;
+        w->topology = M.params.topology;
     }
     w->cell = M.params.cell; w->erosion = M.params.erosion; w->aridity = M.params.aridity; w->roads = M.params.roads;
     w->generator = wmap::VERSION;
@@ -365,6 +550,8 @@ void App::selectSavedWorld(const store::SavedWorld& w) {
     prefs_.mapSeed = int(w.seed);
     prefs_.mapSizeKm = w.sizeKm;
     prefs_.mapClimate = w.climate;
+    prefs_.mapTopology = w.topology;
+    prefs_.mapRoute = -1;
     pendingStart_ = w;
     spawnKey_.clear();   // re-resolve the start when the picker next draws this map
     requestMap();
@@ -375,7 +562,7 @@ void App::selectSavedWorld(const store::SavedWorld& w) {
 void App::drawSaveWorldButton(Rectangle r) {
     auto m = mapIfReady();
     if (!m) { button(r, "Save this world", false, false); return; }
-    store::SavedWorld* w = savedWorldFor(m->params.seed, int(std::lround(m->params.size / 1024.f)), m->params.climate);
+    store::SavedWorld* w = savedWorldFor(m->params.seed, int(std::lround(m->params.size / 1024.f)), m->params.climate, m->params.topology);
     MapStart st = pickedStart(*m);
     bool same = w && w->hasStart == st.set && (!st.set || (w->road == st.road && w->idx == st.idx && w->fwd == st.fwd && w->generator == wmap::VERSION));
     const char* label = !w ? "Save this world" : same ? "Saved in your worlds" : "Save this start point";
@@ -406,13 +593,13 @@ void App::drawSavedWorlds(float x, float& y, float w, float bottom) {
         const auto& sw = list[i];
         Rectangle row{L.x, L.y + i * (rowH + 6) - sc, L.width - 8, rowH};
         if (row.y + rowH < L.y || row.y > L.y + L.height) continue;
-        bool sel = prefs_.mapSeed == int(sw.seed) && prefs_.mapSizeKm == sw.sizeKm && prefs_.mapClimate == sw.climate;
+        bool sel = prefs_.mapSeed == int(sw.seed) && prefs_.mapSizeKm == sw.sizeKm && prefs_.mapClimate == sw.climate && prefs_.mapTopology == sw.topology;
         bool h = hovered(row) && CheckCollisionPointRec(ui::mouseLogical(), L);
         DrawRectangleRounded(row, 0.22f, 8, sel ? ui::accentA(40) : h ? ui::HOVER : ui::PANEL2);
         if (sel) DrawRectangleRoundedLinesEx(row, 0.22f, 8, 1.5f, ACCENT);
         text(sw.name, row.x + 14, row.y + 9, F::Body, TEXT, 17);
         auto d = dates::localDate(sw.savedAt);
-        std::snprintf(b, sizeof b, "Map #%u  \xC2\xB7  %d km  \xC2\xB7  %s  \xC2\xB7  %d places  \xC2\xB7  saved %s%s", sw.seed, sw.sizeKm, CLIMATE_NAMES[std::clamp(sw.climate, 0, 3)],
+        std::snprintf(b, sizeof b, "Map #%u  \xC2\xB7  %d km  \xC2\xB7  %s  \xC2\xB7  %d places  \xC2\xB7  saved %s%s", sw.seed, sw.sizeKm, CLIMATE_NAMES[std::clamp(sw.climate, 0, 5)],
                       sw.towns, d ? fmtDateShort(d->y, d->m, d->d).c_str() : "", sw.generator != wmap::VERSION ? "  \xC2\xB7  older generator" : "");
         text(b, row.x + 14, row.y + 36, F::Small, DIM, 13);
         Rectangle del{row.x + row.width - 90, row.y + (rowH - 30) / 2, 78, 30};

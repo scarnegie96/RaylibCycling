@@ -202,6 +202,8 @@ int App::run(int argc, char** argv) {
         else if (a == "--explore") { autoExplore = true; prefs_.mapSeed = std::max(1, std::atoi(next().c_str())); }   // fly over a generated map
         else if (a == "--map-km") prefs_.mapSizeKm = std::atoi(next().c_str());
         else if (a == "--map-climate") prefs_.mapClimate = std::atoi(next().c_str());
+        else if (a == "--map-topology") prefs_.mapTopology = std::atoi(next().c_str());
+        else if (a == "--map-route") prefs_.mapRoute = std::atoi(next().c_str());
         else if (a == "--free-world") prefs_.freeWorld = 1;   // free rides on the generated map (pick the start on the Ride page)
     }
     if (forceKind == "route") setupKind_ = RideKind::Route;
@@ -416,7 +418,7 @@ int App::run(int argc, char** argv) {
             if (devicesModal_ || pauseMenu_ || layoutEdit_) ui::setInputBlocked(true);
             if (!view3d_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawDashboard2d(); }
             else if (layoutEdit_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawRideHud(); }   // Modify UI: the cards, without their inputs
-            else if (!hudHidden_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawRideHud(); drawRoamChoices(); }
+            else if (!hudHidden_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawWorldLabels(); drawRideHud(); drawRoamChoices(); }
             if (drawerOpen_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawEditDrawer(); }
             if (testPanel_ && simActive()) {
                 float W = ui::screenW();
@@ -634,13 +636,14 @@ wmap::Params App::mapParams() const {
     p.seed = uint32_t(std::max(1, prefs_.mapSeed));
     int km = prefs_.mapSizeKm <= 7 ? 5 : (prefs_.mapSizeKm <= 15 ? 10 : 20);
     p.size = 1024.f * km;      // 5 -> 5.12 km (5 m), 10 -> 10.24 km (10 m), 20 -> 20.48 km (20 m)
-    p.climate = std::clamp(prefs_.mapClimate, 0, 3);
+    p.climate = std::clamp(prefs_.mapClimate, 0, int(wmap::CLIMATES) - 1);
+    p.topology = std::clamp(prefs_.mapTopology, 0, int(wmap::TOPOLOGIES) - 1);
     return p;
 }
 
 void App::requestMap() {
     const wmap::Params P = mapParams();
-    std::string key = std::to_string(P.seed) + "_" + std::to_string(int(P.size / 1024)) + "km_c" + std::to_string(P.climate);
+    std::string key = std::to_string(P.seed) + "_" + std::to_string(int(P.size / 1024)) + "km_c" + std::to_string(P.climate) + "_t" + std::to_string(P.topology);
     if (mapFuture_.valid() && mapFor_ == key) return;
     mapFor_ = key;
     mapReqAt_ = GetTime();
@@ -651,7 +654,7 @@ void App::requestMap() {
     std::string path = (dir / ("map_" + key + "_v" + std::to_string(wmap::VERSION) + ".bin")).string();
     mapFuture_ = std::async(std::launch::async, [P, path]() -> std::shared_ptr<const wmap::Map> {
         auto m = std::make_shared<wmap::Map>();
-        if (m->load(path) && m->params.seed == P.seed && m->params.size == P.size && m->params.climate == P.climate) return m;
+        if (m->load(path) && m->params.seed == P.seed && m->params.size == P.size && m->params.climate == P.climate && m->params.topology == P.topology) return m;
         auto g = wmap::generate(P);
         g->save(path);
         std::fprintf(stderr, "[map] generated map %u (%.0f km): %d towns, %.0f km of road (%d tunnels, %d bridges), %d rivers, %d lakes\n", P.seed, P.size / 1024, g->stats.towns, g->stats.roadKm, g->stats.tunnels, g->stats.bridges, g->stats.rivers, g->stats.lakes);
@@ -1196,6 +1199,7 @@ void App::frameUpdate(float dt) {
             wheelAngle_ = std::fmod(wheelAngle_ + dd * lane / WHEEL_ROLL_R, 2 * PI);
         }
     }
+    if (course_ && course_->world()) eng_->setSurface(course_->at(eng_->distance()).surface);   // cobbles, gravel, dirt roll slower
     double g = eng_->gradePct(), p3 = eng_->power3s(), ftp = std::max(prof_.ftp, 50.0);
     double v = eng_->speedMps();
     bool wantStand = (g > 7 && p3 > 0.8 * ftp) || (p3 > 1.4 * ftp && cad > 70) || (cad > 0 && cad < 62 && p3 > 0.9 * ftp);

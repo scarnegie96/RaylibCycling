@@ -184,8 +184,25 @@ private:
     bool mapRoute(double km, Route& out);      // a loop on the map as a Route (waits for the map)
     wmap::Params mapParams() const;
     // ---- free roaming on a generated map (RoamUi.cpp): the way on is chosen at junctions
-    struct RoamChoice { int road = -1; bool fwd = true, deadEnd = false; float turn = 0; std::string label, dest; };
-    struct Roam { bool on = false; int node = -1, fromRoad = -1; std::vector<RoamChoice> opts; int sel = 0; std::vector<int> recent; } roam_;
+    struct RoamChoice { int road = -1; bool fwd = true, deadEnd = false, onRoute = false; float turn = 0; std::string label, dest; };
+    struct Roam {
+        bool on = false; int node = -1, fromRoad = -1; std::vector<RoamChoice> opts; int sel = 0; std::vector<int> recent;
+        int route = -1; size_t routeStep = 0; bool onRoute = false; int laps = 0;   // a curated route being followed (Zwift-style: deviate any time)
+        std::vector<int> ptRoad, ptIdx;   // per mapPath_ point: which road, which of its points
+        std::vector<double> ptD;          // per mapPath_ point: distance along the ride's road
+    } roam_;
+    // timed segments met on the road ahead (KOMs, sprints, gravel, cobbles, laps)
+    struct SegOcc { int seg = -1; double d0 = 0, d1 = 0; };
+    std::vector<SegOcc> segOcc_;
+    struct SegLive { int occ = -1; double t0 = 0, kj0 = 0; std::optional<double> pr; } segLive_;
+    double segToastUntil_ = 0;
+    std::string segToast_;
+    void roamRecordPoint(int road, int idx);
+    void roamFindSegments();
+    void roamSegmentsUpdate();
+    void drawSegmentHud();
+    void roamUTurn();
+    void drawWorldLabels();   // hairpin signs and segment gantries, labelled in screen space
     bool roamStart(Route& out);
     // ---- free ride on a generated world (FreeWorldUi.cpp): a 3D miniature to pick the start on
     MapPreview mapPreview_;
@@ -197,6 +214,9 @@ private:
     std::shared_ptr<const wmap::Map> mapIfReady();   // non-blocking: the requested map once it's built, else null
     void drawWorldPicker(Rectangle r);
     void drawWorldOptions(float x, float& y, float w);
+    void drawRouteList(Rectangle r, const wmap::Map& M);   // curated routes beside the miniature
+    void highlightRoute(const wmap::Map& M, int idx);
+    std::string worldKey(const wmap::Map& M) const;          // segment PRs / finished routes are kept per world
     void defaultSpawn();
     // saved generated worlds (store::SavedWorld, ~/.coreray/saved_worlds.json)
     struct MapStart { bool set = false; int road = -1, idx = 0; bool fwd = true; float x = 0, z = 0, hx = 0, hz = 1; };
@@ -208,7 +228,8 @@ private:
     bool savedWorldsLoaded_ = false;
     std::optional<store::SavedWorld> pendingStart_;   // apply this start once its map is ready
     std::vector<store::SavedWorld>& savedWorlds();
-    store::SavedWorld* savedWorldFor(uint32_t seed, int km, int climate);
+    store::SavedWorld* savedWorldFor(uint32_t seed, int km, int climate, int topology);
+    store::SavedWorld* savedWorldFor(uint32_t seed, int km, int climate) { return savedWorldFor(seed, km, climate, prefs_.mapTopology); }
     bool saveWorld(const wmap::Map& M, const MapStart& st);   // add (or update the start of) this world
     MapStart pickedStart(const wmap::Map& M) const;           // the Ride page's pin as a MapStart
     void selectSavedWorld(const store::SavedWorld& w);

@@ -43,6 +43,7 @@ struct Sample {
     float geology = 0.5f;        // 0 bedded / red strata .. 1 crystalline
     float arid = 0;              // desert tint
     float trees = -1.f, shrubs = 0, rocks = 0, grass = 1.f, conifer = 0.f;   // densities 0..1
+    float palm = 0, cypress = 0, acacia = 0, cactus = 0;   // warm-country species: shares of the trees here
     float tunnel = 1e4f;         // distance to a tunnel under the ground here
 };
 
@@ -66,7 +67,7 @@ struct LakeShape {
 
 struct Stats { int windows = 0, nodes = 0, cells = 0; double erodeMs = 0; };
 // generated worlds: a grid cell of a lake (lakes there follow their basin, not a round shore)
-struct LakeCell { float x, z, size, level; };
+struct LakeCell { float x, z, size, level; bool sea = false; };
 
 class Field {
 public:

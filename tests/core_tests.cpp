@@ -33,6 +33,14 @@ static RideSetup withRoute(RideSetup s, const Route& r) { s.route = r; return s;
 
 int main() {
     using namespace phys;
+    // ---------------- surface rolling resistance (Endless Watopia)
+    {
+        NEAR(surfaceCrr(0, 0.004), 0.004, 1e-9);
+        CHECK(surfaceCrr(1) > surfaceCrr(0) && surfaceCrr(2) > surfaceCrr(1) && surfaceCrr(3) > surfaceCrr(2));
+        NEAR(surfaceCrr(2, 0.005), 0.005 + 0.0038, 1e-9);   // the rider's own Crr plus the gravel's extra
+        NEAR(surfaceCrr(-3), surfaceCrr(0), 1e-12);
+        NEAR(surfaceCrr(9), surfaceCrr(3), 1e-12);
+    }
     // ---------------- physics
     {
         Params p; p.massKg = 80;

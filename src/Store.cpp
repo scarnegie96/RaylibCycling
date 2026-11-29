@@ -64,7 +64,7 @@ void load(Profile& p, Prefs& pr) {
     flag("hrAlerts", p.hrAlerts); inum("hrAlertLo", p.hrAlertLo); inum("hrAlertHi", p.hrAlertHi);
     flag("hrAlertHigh", p.hrAlertHigh); flag("hrAlertLow", p.hrAlertLow); num("hrAlertGraceS", p.hrAlertGraceS); num("hrAlertRepeatS", p.hrAlertRepeatS);
     inum("quality", pr.quality); inum("renderScale", pr.renderScale); inum("timeOfDay", pr.timeOfDay); inum("camera", pr.camera); flag("startIn3d", pr.startIn3d);
-    inum("courseSeed", pr.courseSeed); inum("scenery", pr.scenery); inum("mapSeed", pr.mapSeed); inum("mapSizeKm", pr.mapSizeKm); inum("mapClimate", pr.mapClimate); inum("freeWorld", pr.freeWorld);
+    inum("courseSeed", pr.courseSeed); inum("scenery", pr.scenery); inum("mapSeed", pr.mapSeed); inum("mapSizeKm", pr.mapSizeKm); inum("mapClimate", pr.mapClimate); inum("mapTopology", pr.mapTopology); inum("mapRoute", pr.mapRoute); inum("freeWorld", pr.freeWorld);
     str("selRoute", pr.selRoute); str("hudLayout", pr.hudLayout);
     inum("todMode", pr.todMode); num("todHour", pr.todHour); num("cycleMinutes", pr.cycleMinutes);
     inum("weatherMode", pr.weatherMode); str("weatherKind", pr.weatherKind);
@@ -102,7 +102,7 @@ void save(const Profile& p, const Prefs& pr) {
       << "\nhrAlertLow=" << p.hrAlertLow << "\nhrAlertGraceS=" << p.hrAlertGraceS << "\nhrAlertRepeatS=" << p.hrAlertRepeatS
       << "\ntheme=" << pr.theme << "\naccent=" << pr.accent << "\nhudStyle=" << pr.hudStyle << "\nuiSize=" << pr.uiSize << "\nhudSize=" << pr.hudSize
       << "\nquality=" << pr.quality << "\nrenderScale=" << pr.renderScale << "\ntimeOfDay=" << pr.timeOfDay << "\ncamera=" << pr.camera << "\nstartIn3d=" << pr.startIn3d
-      << "\ncourseSeed=" << pr.courseSeed << "\nscenery=" << pr.scenery << "\nmapSeed=" << pr.mapSeed << "\nmapSizeKm=" << pr.mapSizeKm << "\nmapClimate=" << pr.mapClimate << "\nfreeWorld=" << pr.freeWorld << "\nshifterId=" << pr.shifterId << "\nshifterName=" << pr.shifterName << "\ntrainerId=" << pr.trainerId << "\ntrainerName=" << pr.trainerName << "\nhrId=" << pr.hrId
+      << "\ncourseSeed=" << pr.courseSeed << "\nscenery=" << pr.scenery << "\nmapSeed=" << pr.mapSeed << "\nmapSizeKm=" << pr.mapSizeKm << "\nmapClimate=" << pr.mapClimate << "\nmapTopology=" << pr.mapTopology << "\nmapRoute=" << pr.mapRoute << "\nfreeWorld=" << pr.freeWorld << "\nshifterId=" << pr.shifterId << "\nshifterName=" << pr.shifterName << "\ntrainerId=" << pr.trainerId << "\ntrainerName=" << pr.trainerName << "\nhrId=" << pr.hrId
       << "\nhrName=" << pr.hrName << "\nsimEnabled=" << pr.simEnabled << "\nsimEffortW=" << pr.sim.effortW << "\nsimPowerW=" << pr.sim.powerW
       << "\nsimHrBpm=" << pr.sim.hrBpm << "\nsimCadence=" << pr.sim.cadenceRpm << "\nsimVariability=" << pr.sim.variability
       << "\nsimPowerSource=" << int(pr.sim.powerSource) << "\nsimPattern=" << int(pr.sim.pattern) << "\nsimHrSource=" << int(pr.sim.hrSource)
@@ -322,7 +322,7 @@ std::vector<SavedWorld> loadSavedWorlds() {
     for (const auto& e : v.arr("worlds")) {
         SavedWorld w;
         w.id = e.strOr("id"); w.name = e.strOr("name"); w.savedAt = e.strOr("saved_at");
-        w.seed = uint32_t(e.numOr("seed", 1)); w.sizeKm = int(e.numOr("size_km", 20)); w.climate = int(e.numOr("climate", 0));
+        w.seed = uint32_t(e.numOr("seed", 1)); w.sizeKm = int(e.numOr("size_km", 20)); w.climate = int(e.numOr("climate", 0)); w.topology = int(e.numOr("topology", 2));
         w.cell = float(e.numOr("cell_m", 20)); w.erosion = float(e.numOr("erosion", 1)); w.aridity = float(e.numOr("aridity", 0)); w.roads = e.boolOr("roads", true);
         w.generator = int(e.numOr("generator_version", 0));
         if (auto s = e.get("start"); s && s->type == json::Value::Object) {
@@ -345,7 +345,7 @@ bool saveSavedWorlds(const std::vector<SavedWorld>& ws) {
     for (const auto& w : ws) {
         json::Value e = json::Value::object();
         e["id"] = w.id; e["name"] = w.name; e["saved_at"] = w.savedAt;
-        e["seed"] = (unsigned long long)w.seed; e["size_km"] = w.sizeKm; e["climate"] = w.climate;
+        e["seed"] = (unsigned long long)w.seed; e["size_km"] = w.sizeKm; e["climate"] = w.climate; e["topology"] = w.topology;
         e["cell_m"] = double(w.cell); e["erosion"] = double(w.erosion); e["aridity"] = double(w.aridity); e["roads"] = w.roads;
         e["generator_version"] = w.generator;
         if (w.hasStart) {

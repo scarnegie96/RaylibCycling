@@ -170,6 +170,10 @@ const Species_ SPECIES_DEF[SPECIES] = {
     {{"aspen_large", "ash_small"}, 16.f, 22.f, 1, 150, 40, false},   // "Poplar": tall, narrow
     {{"pine_large", "pine_medium"}, 17.f, 24.f, 2, 20, 235, true},   // "Spruce"
     {{"pine_medium", "pine_small"}, 12.f, 18.f, 2, 60, 180, true},   // "Pine"
+    {{"", ""}, 9.f, 14.f, 0, 120, 60, false},                         // Palm (built by hand)
+    {{"pine_small", "pine_medium"}, 10.f, 15.f, 2, 40, 60, true},     // Cypress: a pine squeezed into a column
+    {{"oak_medium", "oak_small"}, 7.f, 10.f, 0, 150, 70, false},      // Acacia: an oak flattened into an umbrella
+    {{"", ""}, 3.f, 6.f, 0, 130, 120, false},                         // Cactus (built by hand)
 };
 const char* BUSH_PRESETS[BUSHES] = {"bush_1", "bush_2", "bush_3"};
 
@@ -185,7 +189,7 @@ eztree::Detail detailFor(bool lo, bool conifer, bool bush) {
 }
 
 Mesh toMesh(const eztree::Options& o, const eztree::Skeleton& sk, const eztree::Detail& d, float scale, int tile, unsigned char hue,
-            unsigned char bark, bool conifer, int maxBranchLevel, float* heightOut) {
+            unsigned char bark, bool conifer, int maxBranchLevel, float* heightOut, float xzScale = 1.f, float yScale = 1.f) {
     eztree::Geometry g = eztree::mesh(o, sk, d);
     MeshBuilder b;
     float H = 0;
@@ -209,7 +213,7 @@ Mesh toMesh(const eztree::Options& o, const eztree::Skeleton& sk, const eztree::
             uint32_t vi = g.branchIdx[i + k];
             if (remap[vi] < 0) {
                 const auto& v = g.branchVerts[vi];
-                Vector3 p{v.p.x * scale, v.p.y * scale, v.p.z * scale};
+                Vector3 p{v.p.x * scale * xzScale, v.p.y * scale * yScale, v.p.z * scale * xzScale};
                 unsigned char ao = (unsigned char)std::clamp(120.f + 135.f * std::min(1.f, p.y / std::max(1.f, H * 0.45f)), 0.f, 255.f);
                 remap[vi] = b.add(p, {v.n.x, v.n.y, v.n.z}, {v.u, v.v * scale}, Color{128, ao, bark, 255});
             }
@@ -223,7 +227,7 @@ Mesh toMesh(const eztree::Options& o, const eztree::Skeleton& sk, const eztree::
         unsigned short id[4];
         for (int k = 0; k < 4; ++k) {
             const auto& v = g.leafVerts[i + k];
-            Vector3 p{v.p.x * scale, v.p.y * scale, v.p.z * scale};
+            Vector3 p{v.p.x * scale * xzScale, v.p.y * scale * yScale, v.p.z * scale * xzScale};
             // ez-tree's rounded normal, pulled towards "out of the crown" so the canopy shades as
             // one soft volume (conifers: out from the trunk, a cone)
             Vector3 out = conifer ? Vector3{p.x, (p.y - H * 0.55f) * 0.35f + R * 0.25f, p.z} : Vector3Subtract(p, cc);
@@ -244,7 +248,7 @@ Mesh toMesh(const eztree::Options& o, const eztree::Skeleton& sk, const eztree::
     return b.build(true);
 }
 
-Built grown(const eztree::Options& base, uint32_t seed, float targetH, int tile, unsigned char hue, unsigned char bark, bool conifer, bool bush) {
+Built grown(const eztree::Options& base, uint32_t seed, float targetH, int tile, unsigned char hue, unsigned char bark, bool conifer, bool bush, float xzScale = 1.f, float yScale = 1.f) {
     eztree::Options o = base;
     o.seed = seed;
     eztree::Skeleton sk = eztree::grow(o);
@@ -253,12 +257,12 @@ Built grown(const eztree::Options& base, uint32_t seed, float targetH, int tile,
     for (auto& l : sk.leaves) H0 = std::max(H0, l.origin.y + l.size);
     float scale = targetH / std::max(1.f, H0);
     Built out;
-    out.hi = toMesh(o, sk, detailFor(false, conifer, bush), scale, tile, hue, bark, conifer, 9, &out.height);
-    out.lo = toMesh(o, sk, detailFor(true, conifer, bush), scale, tile, hue, bark, conifer, std::max(1, o.levels - 1), nullptr);
+    out.hi = toMesh(o, sk, detailFor(false, conifer, bush), scale, tile, hue, bark, conifer, 9, &out.height, xzScale, yScale);
+    out.lo = toMesh(o, sk, detailFor(true, conifer, bush), scale, tile, hue, bark, conifer, std::max(1, o.levels - 1), nullptr, xzScale, yScale);
     if (!bush) {
         eztree::Detail sd;
         sd.sectionStride = 8; sd.segmentFactor = 0.3f; sd.leafStride = 12; sd.leafScale = 3.2f; sd.billboard = 0;
-        out.shadow = toMesh(o, sk, sd, scale, tile, hue, bark, conifer, 1, nullptr);
+        out.shadow = toMesh(o, sk, sd, scale, tile, hue, bark, conifer, 1, nullptr, xzScale, yScale);
     }
     return out;
 }
@@ -443,10 +447,134 @@ Texture2D leafAtlas(int quality) {
     return t;
 }
 
+// ---------------------------------------------------------------- hand-built warm-country species
+// Same vertex conventions as the grown trees: bark = colour {128, ao, bark}, foliage = {0, ao, hue}
+// with leaf-atlas UVs, so the tree shader, shadows and impostors treat them alike.
+void barkTube(MeshBuilder& b, const std::vector<Vector3>& spine, const std::vector<float>& rad, unsigned char bark, int segs, float H) {
+    for (size_t s = 0; s + 1 < spine.size(); ++s) {
+        Vector3 a = spine[s], c = spine[s + 1];
+        for (int q = 0; q < segs; ++q) {
+            float a0 = 2 * PI_F * q / segs, a1 = 2 * PI_F * (q + 1) / segs;
+            Vector3 n0{std::cos(a0), 0, std::sin(a0)}, n1{std::cos(a1), 0, std::sin(a1)};
+            unsigned char ao0 = (unsigned char)std::clamp(120.f + 135.f * a.y / std::max(1.f, H * 0.45f), 0.f, 255.f);
+            unsigned char ao1 = (unsigned char)std::clamp(120.f + 135.f * c.y / std::max(1.f, H * 0.45f), 0.f, 255.f);
+            unsigned short i0 = b.add(Vector3Add(a, Vector3Scale(n0, rad[s])), n0, {float(q) / segs, a.y}, Color{128, ao0, bark, 255});
+            unsigned short i1 = b.add(Vector3Add(a, Vector3Scale(n1, rad[s])), n1, {float(q + 1) / segs, a.y}, Color{128, ao0, bark, 255});
+            unsigned short i2 = b.add(Vector3Add(c, Vector3Scale(n1, rad[s + 1])), n1, {float(q + 1) / segs, c.y}, Color{128, ao1, bark, 255});
+            unsigned short i3 = b.add(Vector3Add(c, Vector3Scale(n0, rad[s + 1])), n0, {float(q) / segs, c.y}, Color{128, ao1, bark, 255});
+            b.tri(i0, i2, i1);
+            b.tri(i0, i3, i2);
+        }
+    }
+}
+Built buildPalm(uint32_t seed, float H, bool lo) {
+    Rng rng(seed);
+    MeshBuilder b;
+    // a gently curved, slender trunk
+    std::vector<Vector3> spine;
+    std::vector<float> rad;
+    float lean = rng.r(0.05f, 0.18f), dir = rng.r(0, 2 * PI_F);
+    const int S = lo ? 5 : 9;
+    for (int s = 0; s <= S; ++s) {
+        float t = float(s) / S;
+        float off = lean * H * t * t;
+        spine.push_back({std::cos(dir) * off, H * t, std::sin(dir) * off});
+        rad.push_back(0.24f - 0.08f * t);
+    }
+    barkTube(b, spine, rad, 60, lo ? 5 : 8, H);
+    // the crown: 7-9 arched fronds, each a strip of leaf cards drooping from the top
+    Vector3 top = spine.back();
+    const int F = 7 + int(rng.f() * 3);
+    const float u0 = 0.f, v0 = 0.f;
+    for (int f = 0; f < F; ++f) {
+        float a = 2 * PI_F * f / F + rng.r(-0.2f, 0.2f);
+        float len = H * rng.r(0.32f, 0.42f), rise = rng.r(0.25f, 0.55f);
+        Vector3 d{std::cos(a), 0, std::sin(a)}, side{-std::sin(a), 0, std::cos(a)};
+        const int K = lo ? 2 : 4;
+        Vector3 prev = top;
+        for (int k = 1; k <= K; ++k) {
+            float t = float(k) / K;
+            Vector3 p = Vector3Add(top, {d.x * len * t, len * (rise * t - 0.9f * t * t), d.z * len * t});
+            float w = len * 0.16f * (1.f - 0.55f * t);
+            Vector3 n = Vector3Normalize(Vector3Add({0, 1, 0}, Vector3Scale(d, 0.3f)));
+            unsigned char ao = (unsigned char)(150 + 100 * t);
+            unsigned short i0 = b.add(Vector3Add(prev, Vector3Scale(side, w)), n, {u0 + 0.05f, v0 + 0.05f + 0.4f * (k - 1) / K}, Color{0, ao, 120, 255});
+            unsigned short i1 = b.add(Vector3Subtract(prev, Vector3Scale(side, w)), n, {u0 + 0.45f, v0 + 0.05f + 0.4f * (k - 1) / K}, Color{0, ao, 120, 255});
+            unsigned short i2 = b.add(Vector3Subtract(p, Vector3Scale(side, w * 0.8f)), n, {u0 + 0.45f, v0 + 0.05f + 0.4f * k / K}, Color{0, ao, 120, 255});
+            unsigned short i3 = b.add(Vector3Add(p, Vector3Scale(side, w * 0.8f)), n, {u0 + 0.05f, v0 + 0.05f + 0.4f * k / K}, Color{0, ao, 120, 255});
+            b.tri(i0, i1, i2); b.tri(i0, i2, i3);
+            b.tri(i0, i2, i1); b.tri(i0, i3, i2);   // (both faces)
+            prev = p;
+        }
+    }
+    Built out;
+    out.height = H;
+    out.hi = b.build(true);
+    return out;
+}
+Built buildCactus(uint32_t seed, float H, bool lo) {
+    Rng rng(seed);
+    MeshBuilder b;
+    // a ribbed column (saguaro / cardon) with an arm or two, shaded like a solid green leaf mass
+    auto column = [&](Vector3 base, float h, float r, int segs) {
+        const int S = lo ? 3 : 6;
+        for (int s = 0; s < S; ++s) {
+            float y0 = h * s / S, y1 = h * (s + 1) / S;
+            float r0 = s == S - 1 ? r : r, r1 = s == S - 1 ? r * 0.55f : r;
+            for (int q = 0; q < segs; ++q) {
+                float a0 = 2 * PI_F * q / segs, a1 = 2 * PI_F * (q + 1) / segs;
+                float rib0 = (q % 2) ? 0.88f : 1.f, rib1 = ((q + 1) % 2) ? 0.88f : 1.f;
+                Vector3 n0{std::cos(a0), 0.15f, std::sin(a0)}, n1{std::cos(a1), 0.15f, std::sin(a1)};
+                unsigned char ao0 = (unsigned char)(120 + 120 * y0 / std::max(1.f, h)), ao1 = (unsigned char)(120 + 120 * y1 / std::max(1.f, h));
+                unsigned short i0 = b.add({base.x + std::cos(a0) * r0 * rib0, base.y + y0, base.z + std::sin(a0) * r0 * rib0}, n0, {0.25f, 0.3f}, Color{0, ao0, 130, 255});
+                unsigned short i1 = b.add({base.x + std::cos(a1) * r0 * rib1, base.y + y0, base.z + std::sin(a1) * r0 * rib1}, n1, {0.26f, 0.3f}, Color{0, ao0, 130, 255});
+                unsigned short i2 = b.add({base.x + std::cos(a1) * r1 * rib1, base.y + y1, base.z + std::sin(a1) * r1 * rib1}, n1, {0.26f, 0.31f}, Color{0, ao1, 130, 255});
+                unsigned short i3 = b.add({base.x + std::cos(a0) * r1 * rib0, base.y + y1, base.z + std::sin(a0) * r1 * rib0}, n0, {0.25f, 0.31f}, Color{0, ao1, 130, 255});
+                b.tri(i0, i2, i1); b.tri(i0, i3, i2);
+            }
+        }
+    };
+    const int segs = lo ? 6 : 12;
+    const float R = H * 0.07f;
+    column({0, 0, 0}, H, R, segs);
+    int arms = 1 + int(rng.f() * 2.f);
+    for (int a = 0; a < arms; ++a) {
+        float ang = rng.r(0, 2 * PI_F), y = H * rng.r(0.3f, 0.55f), out = R * 2.4f;
+        Vector3 elbow{std::cos(ang) * out, y, std::sin(ang) * out};
+        // the arm's horizontal stub, then up
+        column({std::cos(ang) * out * 0.5f, y - R * 0.6f, std::sin(ang) * out * 0.5f}, R * 1.2f, R * 0.75f, segs);
+        column(elbow, H * rng.r(0.25f, 0.4f), R * 0.72f, segs);
+    }
+    Built out;
+    out.height = H;
+    out.hi = b.build(true);
+    return out;
+}
+
 Built build(int type, int quality) {
     (void)quality;
     const Species_& sp = SPECIES_DEF[type / VARIANTS];
     const int var = type % VARIANTS;
+    const int species = type / VARIANTS;
+    if (species == Palm || species == Cactus) {
+        uint32_t seed = g_seed * 2654435761u + uint32_t(type) * 97u + 13u;
+        Rng rng(seed);
+        float h = rng.r(sp.hMin, sp.hMax);
+        Built hi = species == Palm ? buildPalm(seed, h, false) : buildCactus(seed, h, false);
+        Built lo = species == Palm ? buildPalm(seed, h, true) : buildCactus(seed, h, true);
+        Built sh = species == Palm ? buildPalm(seed, h, true) : buildCactus(seed, h, true);
+        hi.lo = lo.hi;
+        hi.shadow = sh.hi;
+        return hi;
+    }
+    if (species == Cypress || species == Acacia) {
+        const eztree::Options* o = eztree::preset(sp.presets[var]);
+        uint32_t seed = g_seed * 2654435761u + uint32_t(type) * 97u + 13u;
+        Rng rng(seed);
+        float h = rng.r(sp.hMin, sp.hMax);
+        if (species == Cypress) return grown(*o, seed % 65536u, h, sp.tile, sp.hue, sp.bark, true, false, 0.38f, 1.f);   // a narrow column
+        return grown(*o, seed % 65536u, h * 1.6f, sp.tile, sp.hue, sp.bark, false, false, 1.45f, 0.62f);               // a flat umbrella
+    }
     const eztree::Options* o = eztree::preset(sp.presets[var]);
     uint32_t seed = g_seed * 2654435761u + uint32_t(type) * 97u + 13u;
     Rng rng(seed);
@@ -496,6 +624,18 @@ int pickTypeWorld(float alt, float conifer, float r1, float r2) {
     return sp * VARIANTS + (r2 < 0.5f ? 0 : 1);
 }
 
-bool isConifer(int type) { int s = type / VARIANTS; return s == Spruce || s == Pine; }
+bool isConifer(int type) { int s = type / VARIANTS; return s == Spruce || s == Pine || s == Cypress; }
+
+int pickTypeWarm(float alt, float conifer, float palm, float cypress, float acacia, float cactus, float r1, float r2) {
+    float warm = palm + cypress + acacia + cactus;
+    if (warm <= 0.01f || r2 > warm) return pickTypeWorld(alt, conifer, r1, r2 / std::max(1e-3f, 1.f - std::min(0.99f, warm)) * 0.999f);
+    float pick = r1 * warm;
+    int sp = Palm;
+    if (pick < palm) sp = Palm;
+    else if ((pick -= palm) < cypress) sp = Cypress;
+    else if ((pick -= cypress) < acacia) sp = Acacia;
+    else sp = Cactus;
+    return sp * VARIANTS + (r2 < 0.5f * warm ? 0 : 1);
+}
 
 }  // namespace trees

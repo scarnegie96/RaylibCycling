@@ -861,7 +861,7 @@ void App::drawPauseMenu() {
     y += 62;
     if (genWorld) {
         const int km = int(std::lround(map_->params.size / 1024.f));
-        const store::SavedWorld* sw = savedWorldFor(map_->params.seed, km, map_->params.climate);
+        const store::SavedWorld* sw = savedWorldFor(map_->params.seed, km, map_->params.climate, map_->params.topology);
         if (sw) button({r.x + 40, y, r.width - 80, 50}, "Seed " + std::to_string(map_->params.seed) + " is in your saved list", false, false, 16);
         else if (button({r.x + 40, y, r.width - 80, 50}, "Add seed to saved list") && saveWorld(*map_, rideMapStart_))
             toast("Saved: Free ride > Saved worlds starts you right here", GOOD);

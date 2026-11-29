@@ -378,18 +378,7 @@ void App::drawRidePage(Rectangle r) {
             break;
         }
         case RideKind::Free: {
-            text("Mode", x, y, F::Small, DIM);
-            y += 22;
-            static const std::vector<std::string> modes = {"Follow the road", "Power (ERG)", "Level", "Heart rate"};
-            int m = segmented({x, y, w, 38}, modes, int(setupFreeMode_));
-            if (m >= 0) setupFreeMode_ = FreeMode(m);
-            y += 50;
-            static const char* desc[] = {"SIM mode: the trainer follows the road. Up / Down choose how much the road ahead climbs.",
-                                         "ERG: hold fixed watts. Up/Down change the target by 5 W.",
-                                         "Resistance level, like a classic trainer. Up/Down change the level.",
-                                         "ERG adjusted automatically to hold a target heart rate (needs a strap)."};
-            textWrapped(desc[int(setupFreeMode_)], {x, y, w, 40}, F::Small, DIM, 15);
-            y += 44;
+            setupFreeMode_ = FreeMode::Gradient;   // free rides follow the road (SIM)
             text("Goal", x, y, F::Small, DIM);
             y += 22;
             static const std::vector<std::string> goals = {"None", "Time", "Distance", "kJ", "kcal", "Climbing"};
@@ -426,8 +415,21 @@ void App::drawRidePage(Rectangle r) {
                 store::save(prof_, prefs_);
             }
             y += 50;
-            if (freeGen && prefs_.freeWorld == 2) drawSavedWorlds(x, y, w, L.y + L.height - 92);
+            if (freeGen && prefs_.freeWorld == 2) drawSavedWorlds(x, y, w, std::min(L.y + L.height - 92, y + 300));
             else if (freeGen) drawWorldOptions(x, y, w);
+            // the world's routes and KOMs, the rest of the panel down to START
+            if (freeGen) {
+                Rectangle rl{x, y, w, L.y + L.height - 92 - 14 - y};
+                auto wm = mapIfReady();
+                if (wm && !wm->routes.empty() && rl.height >= 90) drawRouteList(rl, *wm);
+                else if (rl.height >= 60) {
+                    DrawRectangleRounded(rl, 14 * 2 / std::min(rl.width, rl.height), 16, ui::PANEL2);
+                    text("Routes", rl.x + 14, rl.y + 12, F::Body, TEXT, 18);
+                    textWrapped(wm ? "This world has no curated routes - free roam it from any road." : "The routes and KOMs appear when the world is ready.",
+                                {rl.x + 14, rl.y + 42, rl.width - 28, 40}, F::Small, DIM, 14);
+                }
+                y += rl.height + 14;
+            }
         } else {
             text("Scenery", x, y, F::Small, DIM);
             y += 22;

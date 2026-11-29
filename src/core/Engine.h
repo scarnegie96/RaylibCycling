@@ -135,6 +135,9 @@ public:
     void difficulty(double deltaPct);
     void shift(int delta);
     void setVirtualShifting(bool on) { profile_.virtualShifting = on; forceCmd_ = true; }
+    // the road surface under the rider (wmap::RoadSurface): rolling resistance follows it
+    void setSurface(int surface);
+    int surface() const { return surface_; }
     bool virtualShifting() const { return profile_.virtualShifting; }
     void setFreeMode(FreeMode m);
     void freeWatts(double deltaW);
@@ -148,6 +151,8 @@ public:
     void extendRoute(const std::vector<SegmentSpec>& segs);
     // free roaming: the road ahead grows by these points (distances continue the route's)
     void appendRoutePoints(const std::vector<RoutePoint>& pts);
+    // free roaming, a U-turn: the road beyond fromD is replaced by these points
+    void replaceRouteTail(double fromD, const std::vector<RoutePoint>& pts);
     bool freeGradientActive() const;  // free ride following the road (Up/Down offset the gradient)
     bool undoSector();
     void extendStep(int seconds);
@@ -272,6 +277,7 @@ private:
     std::optional<TrainerCommand> lastCmd_;
     double lastCmdAt_ = -1e9, nowS_ = 0;
     bool forceCmd_ = true;
+    int surface_ = 0;
 
     FreeMode freeMode_ = FreeMode::Gradient;
     double freeGradePct_ = 0, freeWatts_ = 150, freeLevelPct_ = 30, hrTarget_ = 140, hrW_ = 120, hrCtrlT_ = 0;

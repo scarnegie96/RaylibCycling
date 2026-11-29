@@ -653,7 +653,7 @@ void App::drawProfilePage(Rectangle r) {
             for (int i = 0; i < 4; ++i) if (prefs_.mapSizeKm == sizes[i]) cur = i;
             int sz = segmented({x, y, hw, 32}, {"10 km", "20", "30", "40"}, cur);
             if (sz >= 0 && sizes[sz] != prefs_.mapSizeKm) { prefs_.mapSizeKm = sizes[sz]; requestMap(); changed = true; }
-            int cl = segmented({x + hw + 12, y, hw, 32}, {"Any", "Mild", "Desert", "Cold"}, std::clamp(prefs_.mapClimate, 0, 3));
+            int cl = segmented({x + hw + 12, y, hw, 32}, {"Mix", "Mild", "Dry", "Alpine", "Med", "Tropic"}, std::clamp(prefs_.mapClimate, 0, 5));
             if (cl >= 0 && cl != prefs_.mapClimate) { prefs_.mapClimate = cl; requestMap(); changed = true; }
             y += 42;
             if (button({x, y, w, 32}, "Explore this map (fly over it, no ride)", false, false)) { store::save(prof_, prefs_); startExplore(); return; }

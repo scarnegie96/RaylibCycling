@@ -269,7 +269,7 @@ private:
     std::map<std::pair<int, int>, Chunk> chunks_;
     std::vector<RoadChunk> road_;
     // generated worlds: tunnels (tube, portals, lamps) and bridges, built along their roads
-    struct Structure { Mesh mesh{}; Vector3 center{}; float radius = 0; };
+    struct Structure { Mesh mesh{}; Vector3 center{}; float radius = 0; Color tint{0, 0, 0, 0}; };   // tint: a style's own colour (alpha 0: the kind's default)
     std::map<std::pair<int, int>, Structure> structs_;   // (0 bridge / 1 tunnel, index)
     struct Portal { Vector3 p; float heading; };          // heading: into the tunnel
     std::vector<Portal> portals_;
@@ -298,6 +298,7 @@ private:
     void updateSunTerrain();
     const wmap::Map* structMap_ = nullptr;
     void updateStructures();
+    void updateSettlements(const wmap::Map* M);
     void drawStructures(bool shadowPass, const Vector3& focus, float radius);
     void clearStructures();
     std::vector<Lantern> lanterns_;

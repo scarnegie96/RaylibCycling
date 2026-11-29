@@ -1,5 +1,10 @@
 // world_map: generate a world and write maps of it (PNG).
 //   world_map [--minimap FILE.png [--minimap-res N]] [--seed N] [--size M] [--res M] [--aridity A] [--erosion E] [--loop KM] [--out PREFIX] [--cache FILE]
+//             [--climate C] [--topology T] [--overlays]
+// --overlays also writes PREFIX_cycling.png (Endless Watopia's verification view): coastline and
+// bathymetry, every road coloured by how far it sits from the natural ground (green < 1.8 m,
+// amber < 3.5 m, red beyond: the cut-and-fill heatmap), hero-climb hairpins, KOM / sprint /
+// gravel segment starts and finishes, and the curated routes.
 // Writes PREFIX_terrain.png (biomes, relief, water, roads, towns), PREFIX_biome.png,
 // PREFIX_hydro.png (discharge, lakes, salt flats, washes) and PREFIX_climate.png.
 #include <atomic>
@@ -56,6 +61,7 @@ int main(int argc, char** argv) {
     Params P;
     float res = 10.f, loopKm = 0, cx = 0, cz = 0, view = 0;
     std::string out = "world", cache, minimap;
+    bool overlays = false;
     int minimapRes = 4096;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -67,6 +73,7 @@ int main(int argc, char** argv) {
         else if (a == "--erosion") P.erosion = std::stof(next());
         else if (a == "--climate") P.climate = std::stoi(next());
         else if (a == "--noroads") P.roads = false;
+        else if (a == "--topology") P.topology = std::stoi(next());
         else if (a == "--loop") loopKm = std::stof(next());
         else if (a == "--out") out = next();
         else if (a == "--center") { cx = std::stof(next()); cz = std::stof(next()); }
@@ -74,6 +81,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache") cache = next();
         else if (a == "--minimap") minimap = next();
         else if (a == "--minimap-res") minimapRes = std::stoi(next());
+        else if (a == "--overlays") overlays = true;
     }
     SetTraceLogLevel(LOG_WARNING);
     auto t0 = std::chrono::steady_clock::now();
@@ -235,6 +243,72 @@ int main(int argc, char** argv) {
         }
         std::printf("  loop: %s, %.1f km, %.0f m climbing, %zu points\n", name.c_str(), len / 1000, gain, L.size());
         for (const auto& p : L) terrain.dot(int((p.x - vx0) / res), int((p.z - vz0) / res), view < 6000 ? 1 : 2, 240, 40, 200);
+    }
+    if (overlays) {
+        // the natural ground: the same world without its roads (the terrain is made before them)
+        Params P0 = P;
+        P0.roads = false;
+        auto N = generate(P0);
+        Img cyc(W, W);
+        for (int y = 0; y < W; ++y)
+            for (int x = 0; x < W; ++x) {
+                const Sample& s = sm[size_t(y) * W + x];
+                float g = 60 + 120 * std::min(1.1f, shade(x, y));
+                if (s.water > s.h && s.waterW >= 1e4f) {   // the sea by depth: turquoise shallows .. deep blue
+                    float d = std::clamp((s.water - s.h) / 14.f, 0.f, 1.f);
+                    cyc.set(x, y, 60 - 40 * d, 190 - 110 * d, 200 - 40 * d);
+                } else if (s.water > s.h) cyc.set(x, y, 70, 130, 200);
+                else cyc.set(x, y, g, g, g * 0.97f);
+            }
+        // the coastline
+        for (int y = 1; y < W - 1; ++y)
+            for (int x = 1; x < W - 1; ++x) {
+                auto sea = [&](int a, int b) { const Sample& s = sm[size_t(b) * W + a]; return s.water > s.h && s.waterW >= 1e4f; };
+                if (sea(x, y) != sea(x + 1, y) || sea(x, y) != sea(x, y + 1)) cyc.set(x, y, 255, 255, 255);
+            }
+        auto px = [&](float wx) { return int((wx - vx0) / res); };
+        auto pz = [&](float wz) { return int((wz - vz0) / res); };
+        // the curated routes (thick, under the roads)
+        const unsigned char RC[6][3] = {{14, 165, 233}, {99, 102, 241}, {34, 197, 94}, {217, 160, 72}, {232, 64, 48}, {168, 85, 247}};
+        for (const WorldRoute& rt : M->routes)
+            for (int r : rt.roads)
+                for (const RoadPt& p : M->roads[r].pts) cyc.dot(px(p.x), pz(p.z), view < 6000 ? 3 : 2, RC[rt.archetype][0], RC[rt.archetype][1], RC[rt.archetype][2]);
+        // every road by its cut / fill
+        int nPts = 0, nRed = 0;
+        for (const Road& rd : M->roads)
+            for (const RoadPt& p : rd.pts) {
+                float d = std::fabs(p.y - N->height(p.x, p.z));
+                float r = 40, gg = 200, b = 80;
+                if (p.kind == 1) { r = gg = b = 20; }
+                else if (p.kind == 2) { r = 255; gg = 150; b = 20; }
+                else if (d > 3.5f) { r = 235; gg = 30; b = 30; ++nRed; }
+                else if (d > 1.8f) { r = 245; gg = 190; b = 40; }
+                if (p.kind == 0) ++nPts;
+                cyc.dot(px(p.x), pz(p.z), view < 6000 ? 1 : 0, r, gg, b);
+            }
+        std::printf("  cut/fill heatmap: %d of %d land road points more than 3.5 m off the natural ground\n", nRed, nPts);
+        // segments: start (ring) and finish (dot), and the hero climb's hairpins
+        for (const WorldSegment& g : M->segments) {
+            float r = 16, gg = 160, b = 96;
+            if (g.kind == SegKom) { r = 226; gg = 62; b = 52; }
+            else if (g.kind == SegSprint) { r = 20; gg = 184; b = 212; }
+            else if (g.kind == SegGravel) { r = 222; gg = 160; b = 60; }
+            else if (g.kind == SegCobble) { r = 150; gg = 116; b = 92; }
+            cyc.dot(px(g.sx), pz(g.sz), 7, 20, 20, 20);
+            cyc.dot(px(g.sx), pz(g.sz), 5, r, gg, b);
+            cyc.dot(px(g.ex), pz(g.ez), 5, 20, 20, 20);
+            cyc.dot(px(g.ex), pz(g.ez), 3, 255, 255, 255);
+            for (const auto& h : g.hairpins) { cyc.dot(px(h.x), pz(h.z), 4, 20, 20, 20); cyc.dot(px(h.x), pz(h.z), 2, 255, 230, 60); }
+            std::printf("  segment %-8s %-32s %-7s %6.0f m  +%4.0f m  %4.1f%% avg  %4.1f%% max  %zu hairpins\n", segmentKindName(g.kind), g.name.c_str(), g.category.c_str(), g.lengthM, g.gainM, g.avgGradePct, g.maxGradePct, g.hairpins.size());
+        }
+        for (const WorldRoute& rt : M->routes)
+            std::printf("  route   %-8s %-32s %5.1f km  +%4.0f m  %3.0f%% paved  %.0f/5  %s\n", routeArchetypeName(rt.archetype), rt.name.c_str(), rt.distanceM / 1000, rt.gainM, rt.asphaltFrac * 100, rt.difficulty, rt.subtitle.c_str());
+        for (const Town& t : M->towns) {
+            cyc.dot(px(t.x), pz(t.z), t.rank == 2 ? 6 : 4, 20, 20, 20);
+            cyc.dot(px(t.x), pz(t.z), t.rank == 2 ? 4 : 3, 250, 90, 60);
+        }
+        cyc.save(out + "_cycling.png");
+        std::printf("wrote %s_cycling.png\n", out.c_str());
     }
     terrain.save(out + "_terrain.png");
     bio.save(out + "_biome.png");

@@ -1,3 +1,4 @@
+#include <cmath>
 // SQLite store + CoreKick import + net helpers.
 #include <cstdio>
 #include <filesystem>
@@ -66,6 +67,22 @@ int main() {
         db.deleteRide("own");
         CHECK(db.rideSummaries().size() == 1);
         CHECK(!db.importCoreKick((dir / "missing.db").string(), msg));
+    }
+    // world segment PRs and finished curated routes (Endless Watopia)
+    {
+        Db db;
+        CHECK(db.open((dir / "segments.db").string()));
+        CHECK(!db.bestSegmentTime("w23_10_0_0", 7) && db.segmentEffortCount("w23_10_0_0", 7) == 0);
+        db.addSegmentEffort("w23_10_0_0", 7, "r1", "2026-11-29T10:00:00", 1312.5, 240);
+        db.addSegmentEffort("w23_10_0_0", 7, "r2", "2026-11-30T10:00:00", 1288.0, 251);
+        db.addSegmentEffort("w23_10_0_0", 8, "r2", "2026-11-30T10:30:00", 41.0, 610);
+        db.addSegmentEffort("w24_10_0_0", 7, "r3", "2026-11-30T11:00:00", 900.0, 300);   // another world
+        auto best = db.bestSegmentTime("w23_10_0_0", 7);
+        CHECK(best && std::fabs(*best - 1288.0) < 1e-6);
+        CHECK(db.segmentEffortCount("w23_10_0_0", 7) == 2);
+        CHECK(!db.routeDone("w23_10_0_0", 4));
+        db.addRouteDone("w23_10_0_0", 4, "r2", "2026-11-30T12:00:00");
+        CHECK(db.routeDone("w23_10_0_0", 4) && !db.routeDone("w24_10_0_0", 4));
     }
     // net helpers
     CHECK(net::queryParam("state=abc&code=x%2Fy&scope=read,activity:write", "code") == "x/y");

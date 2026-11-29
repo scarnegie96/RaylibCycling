@@ -713,80 +713,110 @@ static void cycleOnce(const Body& B, Pose& p, const Bike& bike, float drop, floa
     rest(p);
     const Skeleton& s = B.skeleton;
     const float H = B.params.height;
-    const float st = std::clamp(bike.stand, 0.f, 1.f), tk = std::clamp(bike.tuck, 0.f, 1.f) * (1 - st);
-    const float rock = std::sin(bike.crank * 2.f) * (0.3f + bike.effort) * (1.f + st * 2.f);
-    // pelvis: hip centre above the sit bones (out of the saddle: up and forwards over the cranks)
+    const float st = std::clamp(bike.stand, 0.f, 1.f), tk = std::clamp(bike.tuck, 0.f, 1.f) * (1.f - st);
+    // Natural 1x crank-frequency hip/shoulder rock (left on left downstroke, right on right downstroke)
+    const float rock = std::sin(bike.crank) * (0.18f + 0.45f * bike.effort) * (1.f + st * 2.2f);
+    // pelvis: hip centre firmly planted on the saddle when seated; up & forward over the BB when standing
     V3 hipRest = s.bones[Pelvis].head;
-    V3 seatHip = bike.seat + V3{0, 0.045f * H, 0.01f * H};
-    V3 standHip = lerp(bike.seat, (bike.pedalL + bike.pedalR) * 0.5f, 0.45f) + V3{0, 0.16f * H, 0};
-    V3 hip = lerp(seatHip, standHip, st) + V3{rock * 0.006f * H, -drop, 0};
+    V3 seatHip = bike.seat + V3{0, 0.042f * H, 0.012f * H};
+    V3 standHip = lerp(bike.seat, (bike.pedalL + bike.pedalR) * 0.5f, 0.42f) + V3{0, 0.165f * H, 0.02f * H};
+    V3 hip = lerp(seatHip, standHip, st) + V3{rock * 0.0045f * H, -drop, 0};
     p.root = hip - hipRest;
-    // torso lean: find the forward bend that brings the shoulders within a comfortable reach
-    // of the hands (elbows a little bent), spread over pelvis, lumbar and chest
-    V3 hands = (bike.hoodL + bike.hoodR) * 0.5f;
-    float reach = (s.bones[UpperArmL].length + s.bones[ForearmL].length) * (0.86f - 0.04f * tk);
-    float lean = 0.8f;
-    for (int it = 0; it < 14; ++it) {
-        float a = lean;
-        p.local[Pelvis] = flex(a * 0.42f, 0, rock * 0.02f);
-        p.local[Spine] = flex(a * 0.28f, -rock * 0.02f, 0);
-        p.local[Chest] = flex(a * 0.3f, -rock * 0.03f, -rock * 0.02f);
-        Globals g = forward(s, p);
-        V3 shoulders = (g.pos[UpperArmL] + g.pos[UpperArmR]) * 0.5f;
-        float err = len(hands - shoulders) - reach;
-        lean = std::clamp(lean + err / (0.3f * H), 0.15f, 1.45f);
-    }
-    // neck and head look up the road
-    p.local[Neck] = flex(-lean * 0.35f);
-    {
-        Globals g = forward(s, p);
-        V3 fwd = qrot(g.rot[Head], {0, 0, 1});
-        p.local[Head] = qmul(qaxis({1, 0, 0}, std::atan2(fwd.y, fwd.z) - 0.08f), p.local[Head]);
-    }
-    // arms to the hoods: elbows out and down a little
+
+    // Slight forward clavicle protraction so shoulders reach comfortably toward the bars without pinching
     for (int side = 0; side < 2; ++side) {
         int o = side == 0 ? 0 : 6;
         float sx = side == 0 ? 1.f : -1.f;
-        V3 grip = side == 0 ? bike.hoodL : bike.hoodR;
+        p.local[ClavicleL + o] = flex(0.f, -sx * (0.12f + 0.06f * tk), -sx * 0.04f);
+    }
+
+    // Torso lean: hinge primarily at the hips/pelvis (flat, athletic back — NOT hunched/arched!)
+    V3 gripL = bike.hoodL + V3{0, -0.055f * H * tk, -0.015f * H * tk};
+    V3 gripR = bike.hoodR + V3{0, -0.055f * H * tk, -0.015f * H * tk};
+    V3 hands = (gripL + gripR) * 0.5f;
+    float reach = (s.bones[UpperArmL].length + s.bones[ForearmL].length) * (0.85f - 0.05f * tk);
+    float lean = 0.72f;
+    for (int it = 0; it < 14; ++it) {
+        float a = lean;
+        // 68% hip hinge in Pelvis, 18% gentle Spine flex, 14% Chest — natural flat cyclist back
+        p.local[Pelvis] = flex(a * 0.68f, 0.f, rock * 0.015f);
+        p.local[Spine]  = flex(a * 0.18f, -rock * 0.012f, -rock * 0.008f);
+        p.local[Chest]  = flex(a * 0.14f, -rock * 0.015f, -rock * 0.012f);
+        Globals g = forward(s, p);
+        V3 shoulders = (g.pos[UpperArmL] + g.pos[UpperArmR]) * 0.5f;
+        float err = len(hands - shoulders) - reach;
+        lean = std::clamp(lean + err / (0.32f * H), 0.15f, 1.38f);
+    }
+
+    // Neck & head counter-pitch smoothly to look straight down the road ahead
+    p.local[Neck] = flex(-lean * 0.48f);
+    {
+        Globals g = forward(s, p);
+        V3 fwd = qrot(g.rot[Head], {0, 0, 1});
+        float pitchErr = std::atan2(fwd.y, std::max(0.05f, fwd.z));
+        p.local[Head] = qmul(qaxis({1, 0, 0}, pitchErr - 0.06f), p.local[Head]);
+    }
+
+    // Arms to the hoods/drops: relaxed slightly-bent elbows tucked naturally (not flared out)
+    for (int side = 0; side < 2; ++side) {
+        int o = side == 0 ? 0 : 6;
+        float sx = side == 0 ? 1.f : -1.f;
+        V3 grip = side == 0 ? gripL : gripR;
         V3 wrist = grip + V3{0, 0.02f * H, -0.04f * H};
         Globals g = forward(s, p);
         V3 sh = g.pos[UpperArmL + o];
-        twoBoneIK(s, p, UpperArmL + o, ForearmL + o, wrist, sh + V3{sx * 0.16f * H, -0.3f * H, -0.12f * H}, -1.f);
-        // hand forwards along the hood, palm in, fingers wrapped round it
-        aim(s, p, HandL + o, norm(V3{0, -0.25f, 1}), V3{sx * -1.f, 0.2f, 0});
-        p.local[FingersL + o] = qaxis({0, 0, 1}, -sx * 1.25f);
-        p.local[ThumbL + o] = qaxis({0, 0, 1}, -sx * 0.6f);
+        twoBoneIK(s, p, UpperArmL + o, ForearmL + o, wrist, sh + V3{sx * 0.07f * H, -0.34f * H, -0.18f * H}, -1.f);
+        aim(s, p, HandL + o, norm(V3{0, -0.22f, 1.f}), V3{-sx, 0.25f, 0});
+        p.local[FingersL + o] = qaxis({0, 0, 1}, -sx * 1.2f);
+        p.local[ThumbL + o] = qaxis({0, 0, 1}, -sx * 0.55f);
     }
-    // legs: ball of the foot on the pedal, ankle dropping through the back of the stroke
+
+    // Legs: ball of the foot on the pedal, knees tracking straight over the pedals (no frog-splay)
     for (int side = 0; side < 2; ++side) {
         int o = side == 0 ? 0 : 4;
         float sx = side == 0 ? 1.f : -1.f;
         V3 ped = side == 0 ? bike.pedalL : bike.pedalR;
         float a = bike.crank + (side == 0 ? PI : 0.f);
-        float theta = 0.3f + 0.18f * std::sin(a + 0.6f);
+        // Smooth natural ankling through the stroke (slight heel-drop through bottom, slight toe-down over top)
+        float theta = 0.26f + 0.14f * std::sin(a + 0.55f);
         V3 fdir{0, -std::sin(theta), std::cos(theta)};
         float fl = s.bones[FootL + o].length;
         V3 ball = ped + V3{0, 0.02f * H, 0};
         V3 ankle = ball - fdir * fl;
         Globals g = forward(s, p);
         V3 hj = g.pos[ThighL + o];
-        float maxReach = (s.bones[ThighL + o].length + s.bones[ShinL + o].length) * 0.995f;
+        float maxReach = (s.bones[ThighL + o].length + s.bones[ShinL + o].length) * 0.992f;
         excess = std::max(excess, len(ankle - hj) - maxReach);
-        twoBoneIK(s, p, ThighL + o, ShinL + o, ankle, hj + V3{sx * 0.08f * H, 0.1f * H, 0.6f * H}, 1.f);
+        twoBoneIK(s, p, ThighL + o, ShinL + o, ankle, hj + V3{sx * 0.015f * H, 0.12f * H, 0.65f * H}, 1.f);
         g = forward(s, p);
         aim(s, p, FootL + o, ball - g.pos[FootL + o], V3{0, 1, 0});
-        p.local[ToesL + o] = flex(0.1f);
+        p.local[ToesL + o] = flex(0.08f);
     }
 }
 
 void cycle(const Body& B, Pose& p, const Bike& bike) {
-    // a saddle set a touch high for this body: the hips rock down to reach the bottom of the stroke
-    float drop = 0;
-    for (int it = 0; it < 3; ++it) {
+    // Compute a single steady saddle drop for the worst (bottom-dead-center) pedal reach so the
+    // rider's pelvis never bobs up and down once per half-turn.
+    const Skeleton& s = B.skeleton;
+    const float H = B.params.height;
+    const float st = std::clamp(bike.stand, 0.f, 1.f);
+    float drop = 0.f;
+    if (st < 0.99f) {
+        // Bottom of the stroke sits ~0.17 m below the BB centre (midpoint of the two pedals)
+        V3 bb = (bike.pedalL + bike.pedalR) * 0.5f;
+        V3 bdc = {bb.x, bb.y - 0.17f, bb.z};
+        float fl = s.bones[FootL].length;
+        V3 bdcAnkle = bdc + V3{0, 0.02f * H + fl * 0.35f, -fl * 0.93f};
+        V3 seatHip = bike.seat + V3{0, 0.042f * H, 0.012f * H};
+        float maxLeg = (s.bones[ThighL].length + s.bones[ShinL].length) * 0.985f;
+        float need = len(bdcAnkle - seatHip) - maxLeg;
+        if (need > 0.f) drop = need * (1.f - st);
+    }
+    for (int it = 0; it < 2; ++it) {
         float excess = -1e9f;
         cycleOnce(B, p, bike, drop, excess);
-        if (excess <= 0) break;
-        drop += excess * 1.05f;
+        if (excess <= 0.f) break;
+        drop += excess * 1.02f;
     }
 }
 

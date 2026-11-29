@@ -116,6 +116,24 @@ Course::Box Course::extendWorld(const Course& prev, const Route& route, const st
     return b;
 }
 
+Course::Box Course::spliceWorld(const Course& prev, const Route& route, const std::vector<wmap::RoadPt>& path, float fromDist) {
+    Box b{1e9f, 1e9f, -1e9f, -1e9f};
+    for (const auto& p : prev.pts_) {   // the old road beyond the cut goes away
+        if (p.dist < fromDist - 40.f) continue;
+        b.x0 = std::min(b.x0, p.pos.x); b.x1 = std::max(b.x1, p.pos.x);
+        b.z0 = std::min(b.z0, p.pos.z); b.z1 = std::max(b.z1, p.pos.z);
+    }
+    Box e = extendWorld(prev, route, path);
+    for (const auto& p : pts_) {
+        if (p.dist < fromDist - 40.f) continue;
+        b.x0 = std::min(b.x0, p.pos.x); b.x1 = std::max(b.x1, p.pos.x);
+        b.z0 = std::min(b.z0, p.pos.z); b.z1 = std::max(b.z1, p.pos.z);
+    }
+    if (b.x0 > b.x1) return e;
+    b.x0 -= 600.f; b.z0 -= 600.f; b.x1 += 600.f; b.z1 += 600.f;
+    return b;
+}
+
 void Course::buildWorld(const Route& route, std::shared_ptr<const wmap::Map> world, const std::vector<wmap::RoadPt>& path, bool loop) {
     world_ = std::move(world);
     seed_ = world_->params.seed * 2654435761u + 12345u;

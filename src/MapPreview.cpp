@@ -444,6 +444,28 @@ bool MapPreview::draw(Rectangle r, Spawn& spawn, float dt) {
             float rad = (p.type == wmap::NodePass || p.type == wmap::NodeViewpoint ? 0.0038f : 0.0028f) * sc;
             DrawSphere({p.p.x, p.p.y + rad * 0.9f, p.p.z}, rad, pc);
         }
+        // the highlighted route: a glowing path over the roads, pins at its segments
+        if (hlOn_ && map_) {
+            Color glow = hl_.color;
+            for (int r : hl_.roads) {
+                if (r < 0 || r >= int(map_->roads.size())) continue;
+                const int n = int(map_->roads[r].pts.size());
+                const int st = std::max(1, n / 60);
+                Vector3 prev = roadPoint(r, 0);
+                for (int i = st; i < n + st; i += st) {
+                    Vector3 p = roadPoint(r, std::min(i, n - 1));
+                    p.y += 0.0012f; prev.y += 0.0012f;
+                    DrawCylinderEx(prev, p, 0.0021f * sc, 0.0021f * sc, 6, glow);
+                    prev = roadPoint(r, std::min(i, n - 1));
+                }
+            }
+            for (const auto& pin : hl_.pins) {
+                if (pin.road < 0 || pin.road >= int(map_->roads.size())) continue;
+                Vector3 p = roadPoint(pin.road, pin.idx);
+                DrawCylinderEx(p, Vector3Add(p, {0, 0.03f * sc, 0}), 0.0011f * sc, 0.0011f * sc, 6, Color{40, 40, 46, 255});
+                DrawSphere(Vector3Add(p, {0, 0.03f * sc, 0}), 0.0055f * sc, pin.color);
+            }
+        }
         // hover marker and the spawn pin with its direction of travel
         auto arrow = [&](const Spawn& s, Color c, float size) {
             const auto& P = map_->roads[s.road].pts;
@@ -583,6 +605,22 @@ bool MapPreview::draw(Rectangle r, Spawn& spawn, float dt) {
         DrawLineEx(cc, tip, 2.6f, Color{220, 74, 56, 255});
         text("N", cc.x + nx * 12.f - 3.5f, cc.y + ny * 12.f - 5.5f, F::Small, TEXT, 10.f);
     }
+    // the highlighted route's pin labels
+    if (hlOn_ && map_)
+        for (const auto& pin : hl_.pins) {
+            if (pin.label.empty() || pin.road < 0 || pin.road >= int(map_->roads.size())) continue;
+            float sc2 = std::clamp(cdist_ / 2.0f, 0.3f, 1.3f);
+            Vector3 p = Vector3Add(roadPoint(pin.road, pin.idx), {0, 0.03f * sc2, 0});
+            Vector3 toP = Vector3Subtract(p, cam_.position), fwd = Vector3Subtract(cam_.target, cam_.position);
+            if (Vector3DotProduct(toP, fwd) <= 0) continue;
+            Vector2 sp = GetWorldToScreenEx(p, cam_, rtW_, rtH_);
+            Vector2 at{r.x + sp.x / rtW_ * r.width, r.y + sp.y / rtH_ * r.height - 18};
+            if (!CheckCollisionPointRec(at, r)) continue;
+            Vector2 m = ui::measure(pin.label, ui::F::Small, 12);
+            Rectangle b{at.x - m.x / 2 - 7, at.y - 10, m.x + 14, 20};
+            DrawRectangleRounded(b, 1, 8, pin.color);
+            ui::text(pin.label, b.x + 7, b.y + 3, ui::F::Small, Color{255, 255, 255, 255}, 12);
+        }
     // the start pin, in screen space so it stays crisp and on top of the labels
     if (pinOn) {
         {

@@ -36,7 +36,9 @@ struct Prefs {
     int scenery = 0;        // 0: land grown around each road, 1: a generated 20 km map (wmap)
     int mapSeed = 1;        // which generated map
     int mapSizeKm = 20;     // its size (5, 10, or 20 km square)
-    int mapClimate = 0;     // 0 the seed decides, 1 temperate, 2 desert, 3 cold
+    int mapClimate = 0;     // wmap::ClimatePreset: 0 island mix (the seed decides), 1 temperate, 2 desert, 3 alpine, 4 mediterranean, 5 tropical
+    int mapTopology = 0;    // wmap::WorldTopology: 0 island, 1 archipelago, 2 continental
+    int mapRoute = -1;      // the curated route picked for a free ride on a generated world (-1: free roam)
     int freeWorld = 0;      // free rides: 0 the endless road, 1 the generated map (start where you pick)
     std::string selRoute;
     std::string hudLayout;  // moved / resized ride HUD widgets (hud::Layout::save)
@@ -94,6 +96,7 @@ struct SavedWorld {
     std::string id, name, savedAt;
     uint32_t seed = 1;
     int sizeKm = 20, climate = 0;
+    int topology = 2;                            // wmap::WorldTopology (worlds saved before islands were landlocked)
     float cell = 20, erosion = 1, aridity = 0;   // generator inputs that are fixed in the app today
     bool roads = true;
     int generator = 0;                           // wmap::VERSION it was made with

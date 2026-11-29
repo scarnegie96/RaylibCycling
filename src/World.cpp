@@ -34,6 +34,583 @@ float boxDist(int cx, int cz, Vector3 f) {
     float dx = std::max({x0 - f.x, 0.f, f.x - (x0 + CS)}), dz = std::max({z0 - f.z, 0.f, f.z - (z0 + CS)});
     return std::sqrt(dx * dx + dz * dz);
 }
+
+// ------------------------------------------------------------------ squared-off roads & real-world junctions
+constexpr float ROAD_Y_OFF = 0.03f;
+constexpr float VERGE_MID = 0.85f;
+constexpr float VERGE_OUT = 3.0f;
+constexpr float JUNC_UV_V = -2000.f;  // sentinel for FS_ROAD junction hub / corner verge mode
+
+inline int surfRank(int s) {
+    switch (s) {
+        case wmap::SurfAsphalt: return 0;
+        case wmap::SurfCobble:  return 1;
+        case wmap::SurfGravel:  return 2;
+        default:                return 3;
+    }
+}
+
+inline Color roadSurfCol(int surf, int cls, float paintScale = 1.f) {
+    unsigned char r = surf == wmap::SurfGravel ? 255 : 0;
+    unsigned char g = surf == wmap::SurfDirt ? 255 : 0;
+    unsigned char b = surf == wmap::SurfCobble ? 255 : 0;
+    float baseA = surf == wmap::SurfAsphalt ? (cls == wmap::RoadPrimary ? 255.f : cls == wmap::RoadSecondary ? 140.f : 0.f) : 0.f;
+    unsigned char a = (unsigned char)std::clamp(int(std::lround(baseA * std::clamp(paintScale, 0.f, 1.f))), 0, 255);
+    return {r, g, b, a};
+}
+
+inline float cross2D(float ax, float az, float bx, float bz, float cx, float cz) {
+    // Matches ((B - A) x (C - A)).y in raylib Y-up coords (> 0 means upward normal)
+    return (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+}
+
+inline void addTriUp(MeshBuilder& rb, unsigned short i0, unsigned short i1, unsigned short i2) {
+    float ax = rb.v[i0 * 3], az = rb.v[i0 * 3 + 2];
+    float bx = rb.v[i1 * 3], bz = rb.v[i1 * 3 + 2];
+    float cx = rb.v[i2 * 3], cz = rb.v[i2 * 3 + 2];
+    float cr = cross2D(ax, az, bx, bz, cx, cz);
+    if (std::fabs(cr) < 1e-6f) return;
+    if (cr < 0.f) rb.tri(i0, i2, i1);
+    else rb.tri(i0, i1, i2);
+}
+
+bool segIntersect2D(float ax, float az, float bx, float bz, float cx, float cz, float dx, float dz,
+                    float& t, float& u, float& ix, float& iz) {
+    float rx = bx - ax, rz = bz - az;
+    float sx = dx - cx, sz = dz - cz;
+    float den = rx * sz - rz * sx;
+    if (std::fabs(den) < 1e-7f) return false;
+    float qpx = cx - ax, qpz = cz - az;
+    t = (qpx * sz - qpz * sx) / den;
+    u = (qpx * rz - qpz * rx) / den;
+    if (t < -1e-3f || t > 1.001f || u < -1e-3f || u > 1.001f) return false;
+    t = std::clamp(t, 0.f, 1.f);
+    u = std::clamp(u, 0.f, 1.f);
+    ix = ax + rx * t;
+    iz = az + rz * t;
+    return true;
+}
+
+float segDist2D(float px, float pz, float ax, float az, float bx, float bz, float& tOut) {
+    float ex = bx - ax, ez = bz - az;
+    float l2 = ex * ex + ez * ez;
+    float t = l2 > 1e-6f ? std::clamp(((px - ax) * ex + (pz - az) * ez) / l2, 0.f, 1.f) : 0.f;
+    tOut = t;
+    return std::hypot(px - (ax + ex * t), pz - (az + ez * t));
+}
+
+struct RoadCurve {
+    const wmap::Road* rd = nullptr;
+    std::vector<float> s;
+    std::vector<Vector2> tng;  // unit horizontal tangent in forward (a -> b) order
+    float total = 0.f;
+
+    void init(const wmap::Road& R) {
+        rd = &R;
+        const size_t n = R.pts.size();
+        s.assign(n, 0.f);
+        tng.assign(n, {0.f, 1.f});
+        for (size_t i = 1; i < n; ++i)
+            s[i] = s[i - 1] + std::hypot(R.pts[i].x - R.pts[i - 1].x, R.pts[i].z - R.pts[i - 1].z);
+        total = n ? s.back() : 0.f;
+        for (size_t i = 0; i < n; ++i) {
+            size_t ia = i > 0 ? i - 1 : 0;
+            size_t ib = i + 1 < n ? i + 1 : (n ? n - 1 : 0);
+            float dx = R.pts[ib].x - R.pts[ia].x, dz = R.pts[ib].z - R.pts[ia].z;
+            float dl = std::hypot(dx, dz);
+            if (dl > 1e-4f) tng[i] = {dx / dl, dz / dl};
+            else if (i > 0) tng[i] = tng[i - 1];
+        }
+    }
+
+    struct Sample {
+        Vector3 pos;
+        Vector3 fwd;    // unit horizontal direction pointing away from the chosen end
+        Vector3 left;   // (fwd.z, 0, -fwd.x)
+        Vector3 right;  // (-fwd.z, 0, fwd.x)
+        int surf;
+        int kind;
+    };
+
+    Sample at(bool fromA, float dist) const {
+        const auto& P = rd->pts;
+        const size_t n = P.size();
+        float dFwd = fromA ? std::clamp(dist, 0.f, total) : std::clamp(total - dist, 0.f, total);
+        size_t i = 0;
+        if (n >= 2) {
+            auto it = std::upper_bound(s.begin(), s.end(), dFwd);
+            i = it == s.begin() ? 0 : size_t(it - s.begin() - 1);
+            if (i + 1 >= n) i = n - 2;
+        }
+        size_t i1 = std::min(n - 1, i + 1);
+        float segL = s[i1] - s[i];
+        float f = segL > 1e-5f ? std::clamp((dFwd - s[i]) / segL, 0.f, 1.f) : 0.f;
+        Vector3 pos{
+            P[i].x + (P[i1].x - P[i].x) * f,
+            P[i].y + (P[i1].y - P[i].y) * f,
+            P[i].z + (P[i1].z - P[i].z) * f,
+        };
+        float tx = tng[i].x + (tng[i1].x - tng[i].x) * f;
+        float tz = tng[i].y + (tng[i1].y - tng[i].y) * f;
+        float tl = std::hypot(tx, tz);
+        if (tl > 1e-4f) { tx /= tl; tz /= tl; }
+        else { tx = tng[i].x; tz = tng[i].y; }
+        if (!fromA) { tx = -tx; tz = -tz; }
+        Vector3 fwd{tx, 0.f, tz};
+        Vector3 right{-tz, 0.f, tx};
+        Vector3 left{tz, 0.f, -tx};
+        int surf = f < 0.5f ? P[i].surface : P[i1].surface;
+        int kind = f < 0.5f ? P[i].kind : P[i1].kind;
+        return {pos, fwd, left, right, surf, kind};
+    }
+};
+
+// Ear-clipping triangulator for simple 2D (XZ) polygons; emits upward-facing triangles
+void triangulatePolyXZ(MeshBuilder& rb, const std::vector<unsigned short>& poly) {
+    const size_t n0 = poly.size();
+    if (n0 < 3) return;
+    std::vector<unsigned short> v = poly;
+    // Remove consecutive duplicate vertices
+    for (size_t i = 0; i < v.size();) {
+        size_t nxt = (i + 1) % v.size();
+        float dx = rb.v[v[nxt] * 3] - rb.v[v[i] * 3];
+        float dz = rb.v[v[nxt] * 3 + 2] - rb.v[v[i] * 3 + 2];
+        if (dx * dx + dz * dz < 1e-6f && v.size() > 3) v.erase(v.begin() + long(nxt));
+        else ++i;
+    }
+    if (v.size() < 3) return;
+    // Ensure positive signed area in our cross2D convention (CCW from +Y)
+    double area = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        size_t j = (i + 1) % v.size();
+        area += double(rb.v[v[i] * 3 + 2]) * double(rb.v[v[j] * 3]) - double(rb.v[v[i] * 3]) * double(rb.v[v[j] * 3 + 2]);
+    }
+    if (area < 0.0) std::reverse(v.begin(), v.end());
+    auto ptInTri = [&](float px, float pz, float ax, float az, float bx, float bz, float cx, float cz) {
+        float c1 = cross2D(ax, az, bx, bz, px, pz);
+        float c2 = cross2D(bx, bz, cx, cz, px, pz);
+        float c3 = cross2D(cx, cz, ax, az, px, pz);
+        return c1 >= -1e-4f && c2 >= -1e-4f && c3 >= -1e-4f;
+    };
+    int guard = int(v.size()) * int(v.size()) + 16;
+    while (v.size() > 3 && guard-- > 0) {
+        bool clipped = false;
+        const size_t m = v.size();
+        for (size_t i = 0; i < m; ++i) {
+            unsigned short ia = v[(i + m - 1) % m], ib = v[i], ic = v[(i + 1) % m];
+            float ax = rb.v[ia * 3], az = rb.v[ia * 3 + 2];
+            float bx = rb.v[ib * 3], bz = rb.v[ib * 3 + 2];
+            float cx = rb.v[ic * 3], cz = rb.v[ic * 3 + 2];
+            if (cross2D(ax, az, bx, bz, cx, cz) <= 1e-5f) continue;
+            bool empty = true;
+            for (size_t k = 0; k < m; ++k) {
+                unsigned short ik = v[k];
+                if (ik == ia || ik == ib || ik == ic) continue;
+                if (ptInTri(rb.v[ik * 3], rb.v[ik * 3 + 2], ax, az, bx, bz, cx, cz)) { empty = false; break; }
+            }
+            if (!empty) continue;
+            addTriUp(rb, ia, ib, ic);
+            v.erase(v.begin() + long(i));
+            clipped = true;
+            break;
+        }
+        if (!clipped) {
+            // Degenerate/collinear fallback: clip best-area ear
+            size_t best = 0;
+            float bestA = -1e30f;
+            const size_t m2 = v.size();
+            for (size_t i = 0; i < m2; ++i) {
+                unsigned short ia = v[(i + m2 - 1) % m2], ib = v[i], ic = v[(i + 1) % m2];
+                float cr = cross2D(rb.v[ia * 3], rb.v[ia * 3 + 2], rb.v[ib * 3], rb.v[ib * 3 + 2], rb.v[ic * 3], rb.v[ic * 3 + 2]);
+                if (cr > bestA) { bestA = cr; best = i; }
+            }
+            addTriUp(rb, v[(best + m2 - 1) % m2], v[best], v[(best + 1) % m2]);
+            v.erase(v.begin() + long(best));
+        }
+    }
+    if (v.size() == 3) addTriUp(rb, v[0], v[1], v[2]);
+}
+
+struct JuncBranch {
+    int road = -1;
+    bool fromA = true;
+    float hw = 3.0f;
+    int cls = 1;
+    int surf = 0;
+    float len = 0.f;
+    float alpha = 0.f;
+    bool isHub = true;
+    RoadCurve curve;
+    // Computed outputs for road ribbon seam matching
+    float trim = 0.f;
+    float yEdgeL = 0.f;
+    float yEdgeR = 0.f;
+    // For minor (hard-cut) branches
+    int gapIdx = -1;
+    float sGammaR = 0.f, sGammaL = 0.f;
+    float tHitR = 0.f, tHitL = 0.f;
+    Vector3 hitR{}, hitL{};
+    std::vector<Vector3> mouthPts;
+};
+
+struct GammaPt {
+    Vector3 pos;
+    int owner;          // 0 = h_a left edge, 1 = corner C_a, 2 = h_b right edge
+    float distOnBranch; // arc-length on h_a (owner 0) or h_b (owner 2)
+    float s;            // cumulative 2D arc-length along gamma
+};
+
+struct JuncGap {
+    Vector3 corner{};
+    float tL = 0.f;  // arc-length on hub[a]
+    float tR = 0.f;  // arc-length on hub[b]
+    bool straight = false;
+    std::vector<GammaPt> gamma;
+    struct Mouth { float s0, s1; int minorIdx; };
+    std::vector<Mouth> mouths;
+};
+
+struct JunctionSpec {
+    bool valid = false;
+    int node = -1;
+    Vector3 center{};
+    int hubSurf = wmap::SurfAsphalt;
+    int bestCls = wmap::RoadGravel;
+    float maxHW = 2.5f;
+    std::vector<JuncBranch> hub;
+    std::vector<JuncBranch> minor;
+    std::vector<JuncGap> gaps;
+
+    const JuncBranch* findBranch(int roadId, bool fromA) const {
+        for (const auto& b : hub) if (b.road == roadId && b.fromA == fromA) return &b;
+        for (const auto& b : minor) if (b.road == roadId && b.fromA == fromA) return &b;
+        return nullptr;
+    }
+};
+
+Vector3 sampleGamma(const std::vector<GammaPt>& G, float sq, int* ownerOut = nullptr, float* distOut = nullptr) {
+    if (G.empty()) return {};
+    if (sq <= G.front().s) {
+        if (ownerOut) *ownerOut = G.front().owner;
+        if (distOut) *distOut = G.front().distOnBranch;
+        return G.front().pos;
+    }
+    if (sq >= G.back().s) {
+        if (ownerOut) *ownerOut = G.back().owner;
+        if (distOut) *distOut = G.back().distOnBranch;
+        return G.back().pos;
+    }
+    size_t i = 0;
+    while (i + 2 < G.size() && G[i + 1].s < sq) ++i;
+    float ds = G[i + 1].s - G[i].s;
+    float f = ds > 1e-5f ? std::clamp((sq - G[i].s) / ds, 0.f, 1.f) : 0.f;
+    if (ownerOut) *ownerOut = f < 0.5f ? G[i].owner : G[i + 1].owner;
+    if (distOut) {
+        if (G[i].owner == G[i + 1].owner) *distOut = G[i].distOnBranch + (G[i + 1].distOnBranch - G[i].distOnBranch) * f;
+        else *distOut = f < 0.5f ? G[i].distOnBranch : G[i + 1].distOnBranch;
+    }
+    return Vector3Lerp(G[i].pos, G[i + 1].pos, f);
+}
+
+// Compute exact deterministic squared-off junction geometry for node `ni`
+JunctionSpec computeJunction(const wmap::Map& M, int ni) {
+    JunctionSpec J;
+    if (ni < 0 || ni >= int(M.nodes.size())) return J;
+    const auto& nd = M.nodes[ni];
+    if (nd.roads.size() < 3) return J;
+
+    std::vector<JuncBranch> all;
+    std::vector<std::pair<int, bool>> seen;
+    for (int r : nd.roads) {
+        if (r < 0 || r >= int(M.roads.size())) continue;
+        const auto& RD = M.roads[r];
+        if (RD.pts.size() < 2) continue;
+        auto addEnd = [&](bool fromA) {
+            for (auto [sr, sf] : seen) if (sr == r && sf == fromA) return;
+            seen.push_back({r, fromA});
+            JuncBranch br;
+            br.road = r;
+            br.fromA = fromA;
+            br.hw = wmap::roadHalfWidth(RD.cls);
+            br.cls = RD.cls;
+            br.surf = fromA ? RD.pts.front().surface : RD.pts.back().surface;
+            br.curve.init(RD);
+            br.len = br.curve.total;
+            auto s0 = br.curve.at(fromA, 0.f);
+            // Use outgoing direction over the first ~4 m for robust angular ordering
+            auto s1 = br.curve.at(fromA, std::min(4.f, br.len * 0.25f));
+            float dx = s1.pos.x - s0.pos.x, dz = s1.pos.z - s0.pos.z;
+            if (std::hypot(dx, dz) < 0.1f) { dx = s0.fwd.x; dz = s0.fwd.z; }
+            br.alpha = std::atan2(dx, dz);
+            all.push_back(std::move(br));
+        };
+        if (RD.a == ni) addEnd(true);
+        if (RD.b == ni) addEnd(false);
+    }
+    if (all.size() < 3) return J;
+
+    J.valid = true;
+    J.node = ni;
+    J.center = {nd.x, nd.y + ROAD_Y_OFF, nd.z};
+    int surfCnt[4] = {};
+    int surfBestCls[4] = {99, 99, 99, 99};
+    for (const auto& br : all) {
+        J.maxHW = std::max(J.maxHW, br.hw);
+        J.bestCls = std::min(J.bestCls, br.cls);
+        int s = std::clamp(br.surf, 0, 3);
+        surfCnt[s]++;
+        surfBestCls[s] = std::min(surfBestCls[s], br.cls);
+    }
+    // Pick dominant hub surface: highest-priority surface appearing >= 2 times, else highest-priority surface overall
+    bool anyPair = false;
+    for (int s = 0; s < 4; ++s) if (surfCnt[s] >= 2) anyPair = true;
+    int bestS = 0, bestKey = 999999;
+    for (int s = 0; s < 4; ++s) {
+        if (surfCnt[s] == 0) continue;
+        if (anyPair && surfCnt[s] < 2) continue;
+        int key = surfBestCls[s] * 10 + surfRank(s);
+        if (key < bestKey) { bestKey = key; bestS = s; }
+    }
+    J.hubSurf = bestS;
+
+    for (auto& br : all) {
+        br.isHub = (br.surf == J.hubSurf);
+        if (br.isHub) J.hub.push_back(std::move(br));
+        else J.minor.push_back(std::move(br));
+    }
+    auto byAlpha = [](const JuncBranch& a, const JuncBranch& b) { return a.alpha < b.alpha; };
+    std::sort(J.hub.begin(), J.hub.end(), byAlpha);
+    std::sort(J.minor.begin(), J.minor.end(), byAlpha);
+
+    // Edge-case: all branches have distinct surfaces (H == 1): promote all to angular corner layout
+    // while keeping hubSurf on the core polygon and hard-cutting the non-hub branches cleanly.
+    const bool singleHub = J.hub.size() == 1;
+    if (singleHub) {
+        // Compute mutual corners around all branches in angular order, keeping isHub flags
+        for (auto& br : J.minor) J.hub.push_back(std::move(br));
+        J.minor.clear();
+        std::sort(J.hub.begin(), J.hub.end(), byAlpha);
+    }
+
+    const size_t H = J.hub.size();
+    J.gaps.resize(H);
+
+    // Helper: sample edge polyline (side = -1 for left, +1 for right)
+    auto sampleEdge = [](const JuncBranch& br, float side, float maxD) {
+        struct EP { Vector3 p; float d; };
+        std::vector<EP> out;
+        int steps = std::max(2, int(std::ceil(maxD / 2.f)));
+        for (int k = 0; k <= steps; ++k) {
+            float d = maxD * float(k) / steps;
+            auto sm = br.curve.at(br.fromA, d);
+            Vector3 q = Vector3Add(sm.pos, Vector3Scale(sm.right, side * br.hw));
+            q.y = sm.pos.y + ROAD_Y_OFF;
+            out.push_back({q, d});
+        }
+        return out;
+    };
+
+    // 1. Compute corner C[a] and continuous outer boundary polyline gamma[a] for each hub gap (a -> b)
+    for (size_t a = 0; a < H; ++a) {
+        size_t b = (a + 1) % H;
+        const auto& ha = J.hub[a];
+        const auto& hb = J.hub[b];
+        float delta = hb.alpha - ha.alpha;
+        if (delta <= 0.f) delta += 2.f * PI_F;
+
+        float maxA = std::min(22.f, ha.len * 0.40f);
+        float maxB = std::min(22.f, hb.len * 0.40f);
+        auto eL = sampleEdge(ha, -1.f, maxA);
+        auto eR = sampleEdge(hb, +1.f, maxB);
+
+        JuncGap& gap = J.gaps[a];
+        if (delta >= 2.75f) {
+            // Straight or reflex exterior edge (back side of a T/Y junction)
+            gap.straight = true;
+            gap.tL = 0.f;
+            gap.tR = 0.f;
+            auto sa = ha.curve.at(ha.fromA, 0.f);
+            auto sb = hb.curve.at(hb.fromA, 0.f);
+            Vector3 midDir = Vector3Add(sa.left, sb.right);
+            float ml = std::hypot(midDir.x, midDir.z);
+            if (ml < 1e-3f) midDir = sa.left;
+            else { midDir.x /= ml; midDir.z /= ml; }
+            float cosHalf = std::max(0.75f, ml * 0.5f);
+            float reach = std::min(std::max(ha.hw, hb.hw) * 1.15f, 0.5f * (ha.hw + hb.hw) / cosHalf);
+            gap.corner = {nd.x + midDir.x * reach, nd.y + ROAD_Y_OFF, nd.z + midDir.z * reach};
+        } else {
+            // Search for outermost 2D polyline edge-edge intersection
+            bool hit = false;
+            float bestSum = -1.f, bestDA = 0.f, bestDB = 0.f, bestX = nd.x, bestZ = nd.z;
+            for (size_t i = 0; i + 1 < eL.size(); ++i) {
+                for (size_t k = 0; k + 1 < eR.size(); ++k) {
+                    float t, u, ix, iz;
+                    if (segIntersect2D(eL[i].p.x, eL[i].p.z, eL[i + 1].p.x, eL[i + 1].p.z,
+                                       eR[k].p.x, eR[k].p.z, eR[k + 1].p.x, eR[k + 1].p.z, t, u, ix, iz)) {
+                        float da = eL[i].d + (eL[i + 1].d - eL[i].d) * t;
+                        float db = eR[k].d + (eR[k + 1].d - eR[k].d) * u;
+                        if (da + db > bestSum) {
+                            bestSum = da + db; bestDA = da; bestDB = db; bestX = ix; bestZ = iz; hit = true;
+                        }
+                    }
+                }
+            }
+            if (hit) {
+                gap.tL = bestDA;
+                gap.tR = bestDB;
+                float yA = ha.curve.at(ha.fromA, bestDA).pos.y + ROAD_Y_OFF;
+                float yB = hb.curve.at(hb.fromA, bestDB).pos.y + ROAD_Y_OFF;
+                gap.corner = {bestX, 0.5f * (yA + yB), bestZ};
+            } else {
+                // Analytical fallback for obtuse mismatched widths or very acute angles
+                float sinD = std::max(0.18f, std::sin(delta));
+                float cosD = std::cos(delta);
+                float ta = (hb.hw + ha.hw * cosD) / sinD;
+                float sb = (ha.hw + hb.hw * cosD) / sinD;
+                gap.tL = std::clamp(ta, 0.f, maxA);
+                gap.tR = std::clamp(sb, 0.f, maxB);
+                auto pa = ha.curve.at(ha.fromA, gap.tL);
+                auto pb = hb.curve.at(hb.fromA, gap.tR);
+                Vector3 qA = Vector3Add(pa.pos, Vector3Scale(pa.left, ha.hw));
+                Vector3 qB = Vector3Add(pb.pos, Vector3Scale(pb.right, hb.hw));
+                qA.y = pa.pos.y + ROAD_Y_OFF;
+                qB.y = pb.pos.y + ROAD_Y_OFF;
+                if (ta >= 0.f && sb < 0.f) gap.corner = qA;
+                else if (sb >= 0.f && ta < 0.f) gap.corner = qB;
+                else gap.corner = Vector3Lerp(qA, qB, 0.5f);
+            }
+        }
+
+        // Build continuous outer boundary polyline gamma[a]: h_a left edge (maxA -> tL) -> corner -> h_b right edge (tR -> maxB)
+        auto pushG = [&](Vector3 p, int owner, float dBranch) {
+            if (!gap.gamma.empty()) {
+                float dd = std::hypot(p.x - gap.gamma.back().pos.x, p.z - gap.gamma.back().pos.z);
+                if (dd < 0.05f) return;
+                gap.gamma.push_back({p, owner, dBranch, gap.gamma.back().s + dd});
+            } else {
+                gap.gamma.push_back({p, owner, dBranch, 0.f});
+            }
+        };
+        for (int i = int(eL.size()) - 1; i >= 0; --i) {
+            if (eL[i].d > gap.tL + 0.15f) pushG(eL[i].p, 0, eL[i].d);
+        }
+        pushG(gap.corner, 1, 0.f);
+        for (size_t k = 0; k < eR.size(); ++k) {
+            if (eR[k].d > gap.tR + 0.15f) pushG(eR[k].p, 2, eR[k].d);
+        }
+    }
+
+    // 2. Intersect every hard-cut minor branch against its gap's outer boundary polyline gamma[a]
+    std::vector<float> mouthTrim(H, 0.f);
+    for (size_t mi = 0; mi < J.minor.size(); ++mi) {
+        auto& m = J.minor[mi];
+        // Locate which hub gap (a -> b) contains m.alpha
+        int gIdx = int(H) - 1;
+        for (size_t a = 0; a < H; ++a) {
+            size_t b = (a + 1) % H;
+            float da = m.alpha - J.hub[a].alpha;
+            if (da < 0.f) da += 2.f * PI_F;
+            float span = J.hub[b].alpha - J.hub[a].alpha;
+            if (span <= 0.f) span += 2.f * PI_F;
+            if (da <= span + 1e-4f) { gIdx = int(a); break; }
+        }
+        m.gapIdx = gIdx;
+        JuncGap& gap = J.gaps[gIdx];
+        const auto& G = gap.gamma;
+        float maxM = std::min(22.f, m.len * 0.40f);
+        auto eR = sampleEdge(m, +1.f, maxM);
+        auto eL = sampleEdge(m, -1.f, maxM);
+
+        auto hitGamma = [&](const decltype(eR)& edge, float& tHit, float& sHit, Vector3& pHit) -> bool {
+            bool ok = false;
+            float bestT = -1.f;
+            for (size_t i = 0; i + 1 < edge.size(); ++i) {
+                for (size_t k = 0; k + 1 < G.size(); ++k) {
+                    float t, u, ix, iz;
+                    if (segIntersect2D(edge[i].p.x, edge[i].p.z, edge[i + 1].p.x, edge[i + 1].p.z,
+                                       G[k].pos.x, G[k].pos.z, G[k + 1].pos.x, G[k + 1].pos.z, t, u, ix, iz)) {
+                        float dm = edge[i].d + (edge[i + 1].d - edge[i].d) * t;
+                        if (dm > bestT) {
+                            bestT = dm;
+                            tHit = dm;
+                            sHit = G[k].s + (G[k + 1].s - G[k].s) * u;
+                            pHit = {ix, G[k].pos.y + (G[k + 1].pos.y - G[k].pos.y) * u, iz};
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if (ok) return true;
+            // Closest point fallback onto gamma
+            float bestD = 1e9f;
+            for (size_t i = 0; i < edge.size(); ++i) {
+                for (size_t k = 0; k + 1 < G.size(); ++k) {
+                    float u;
+                    float dd = segDist2D(edge[i].p.x, edge[i].p.z, G[k].pos.x, G[k].pos.z, G[k + 1].pos.x, G[k + 1].pos.z, u);
+                    if (dd < bestD) {
+                        bestD = dd;
+                        tHit = edge[i].d;
+                        sHit = G[k].s + (G[k + 1].s - G[k].s) * u;
+                        pHit = Vector3Lerp(G[k].pos, G[k + 1].pos, u);
+                    }
+                }
+            }
+            return bestD < 1e8f;
+        };
+
+        hitGamma(eR, m.tHitR, m.sGammaR, m.hitR);
+        hitGamma(eL, m.tHitL, m.sGammaL, m.hitL);
+        if (m.sGammaR > m.sGammaL) {
+            std::swap(m.sGammaR, m.sGammaL);
+            std::swap(m.hitR, m.hitL);
+            std::swap(m.tHitR, m.tHitL);
+        }
+        // Extract exact mouth polyline along gamma from sGammaR to sGammaL
+        m.mouthPts.clear();
+        m.mouthPts.push_back(m.hitR);
+        for (const auto& gp : G)
+            if (gp.s > m.sGammaR + 0.1f && gp.s < m.sGammaL - 0.1f) m.mouthPts.push_back(gp.pos);
+        m.mouthPts.push_back(m.hitL);
+
+        gap.mouths.push_back({m.sGammaR, m.sGammaL, int(mi)});
+
+        // Ensure hub branches trim at least out to the hard-cut mouth endpoints so their verges never cover the mouth
+        int owR = 1, owL = 1;
+        float dR = 0.f, dL = 0.f;
+        sampleGamma(G, m.sGammaR, &owR, &dR);
+        sampleGamma(G, m.sGammaL, &owL, &dL);
+        size_t bIdx = (size_t(gIdx) + 1) % H;
+        if (owR == 0) mouthTrim[gIdx] = std::max(mouthTrim[gIdx], dR);
+        if (owL == 0) mouthTrim[gIdx] = std::max(mouthTrim[gIdx], dL);
+        if (owR == 2) mouthTrim[bIdx] = std::max(mouthTrim[bIdx], dR);
+        if (owL == 2) mouthTrim[bIdx] = std::max(mouthTrim[bIdx], dL);
+
+        m.trim = std::clamp(std::max(m.tHitR, m.tHitL), 0.5f, maxM);
+        auto smT = m.curve.at(m.fromA, m.trim);
+        float yMid = smT.pos.y + ROAD_Y_OFF;
+        // Match exact mouth corner heights at the ribbon seam
+        m.yEdgeR = (std::fabs(m.trim - m.tHitR) < 0.25f) ? m.hitR.y : yMid;
+        m.yEdgeL = (std::fabs(m.trim - m.tHitL) < 0.25f) ? m.hitL.y : yMid;
+    }
+
+    // Sort mouths along each gap by s0
+    for (auto& gap : J.gaps)
+        std::sort(gap.mouths.begin(), gap.mouths.end(), [](const auto& a, const auto& b) { return a.s0 < b.s0; });
+
+    // 3. Finalize trim & edge heights for every hub branch
+    for (size_t a = 0; a < H; ++a) {
+        size_t prev = (a + H - 1) % H;
+        auto& h = J.hub[a];
+        float maxH = std::min(22.f, h.len * 0.40f);
+        h.trim = std::clamp(std::max({0.5f, J.gaps[a].tL, J.gaps[prev].tR, mouthTrim[a]}), 0.5f, maxH);
+        auto sm = h.curve.at(h.fromA, h.trim);
+        float yBase = sm.pos.y + ROAD_Y_OFF;
+        h.yEdgeL = (!J.gaps[a].straight && std::fabs(h.trim - J.gaps[a].tL) < 0.25f) ? J.gaps[a].corner.y : yBase;
+        h.yEdgeR = (!J.gaps[prev].straight && std::fabs(h.trim - J.gaps[prev].tR) < 0.25f) ? J.gaps[prev].corner.y : yBase;
+    }
+
+    return J;
+}
 }  // namespace
 
 struct Renderer::ChunkData {
@@ -199,13 +776,14 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
         std::vector<terrain::LakeShape> lakes;
         F.waterIn(x0, z0, x0 + CS, z0 + CS, ways, lakes);
         MeshBuilder& wb = d.water;
-        const float minW = j.lod >= 2 ? 6.f : 0.f;  // far away only the bigger rivers show
-        const float cols[5] = {-1.f, -0.55f, 0.f, 0.55f, 1.f};
+        const float minW = j.lod >= 2 ? 4.5f : 0.f;  // keep substantial rivers visible from mountain viewpoints
+        const float cols[7] = {-1.f, -0.78f, -0.40f, 0.f, 0.40f, 0.78f, 1.f};
         for (const auto& w : ways) {
             const size_t n = w.v.size();
             if (n < 2 || w.v[0].half * 2 < minW) continue;
-            // Precompute fold-free cross-section positions so tight river bends never invert bank foam across the channel
-            std::vector<Vector3> rows(n * 5);
+            // Precompute fold-free 7-column cross-sections extending cleanly into the bank contour
+            // so FS_WATER depth-feathering carves organic, curved shorelines even on 80 m trunk rivers.
+            std::vector<Vector3> rows(n * 7);
             for (size_t i = 0; i < n; ++i) {
                 const auto& v = w.v[i];
                 const auto& pa = w.v[i > 0 ? i - 1 : i];
@@ -213,28 +791,29 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                 float tx = pb.x - pa.x, tz = pb.z - pa.z, tl = std::max(1e-3f, std::hypot(tx, tz));
                 float fx = tx / tl, fz = tz / tl;
                 float rx = fz, rz = -fx;
-                float we = v.half + 1.0f;  // edge just beyond the waterline
-                for (int c = 0; c < 5; ++c) {
+                float we = v.half + std::clamp(2.2f + v.half * 0.16f, 2.2f, 6.2f);  // tuck past organic bank coves
+                for (int c = 0; c < 7; ++c) {
                     Vector3 q{v.x + rx * we * cols[c], v.level, v.z + rz * we * cols[c]};
                     if (i > 0) {
-                        const Vector3& prev = rows[(i - 1) * 5 + c];
+                        const Vector3& prev = rows[(i - 1) * 7 + c];
                         float along = (q.x - prev.x) * fx + (q.z - prev.z) * fz;
-                        if (along < 0.08f) {
-                            float push = 0.08f - along;
+                        if (along < 0.04f) {
+                            float push = 0.04f - along;
                             q.x += fx * push;
                             q.z += fz * push;
                         }
                     }
-                    rows[i * 5 + c] = q;
+                    rows[i * 7 + c] = q;
                 }
             }
             auto emitRow = [&](size_t i) {
                 const auto& v = w.v[i];
                 float speed = std::hypot(v.vx, v.vz);
+                float rScale = std::clamp(v.half / 32.f, 0.f, 1.f);
                 unsigned short first = 0;
-                for (int c = 0; c < 5; ++c) {
-                    unsigned short id = wb.add(rows[i * 5 + c], {0, 1, 0}, {v.vx, v.vz},
-                                               {u8(std::fabs(cols[c])), u8(speed / 4.2f), 0, 255});
+                for (int c = 0; c < 7; ++c) {
+                    unsigned short id = wb.add(rows[i * 7 + c], {0, 1, 0}, {v.vx, v.vz},
+                                               {u8(std::fabs(cols[c])), u8(speed / 4.2f), u8(rScale), 255});
                     if (c == 0) first = id;
                 }
                 return first;
@@ -247,7 +826,7 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                 if (wb.v.size() / 3 > 60000) break;
                 unsigned short a0 = havePrev ? prevBase : emitRow(i);
                 unsigned short b0 = emitRow(i + 1);
-                for (int c = 0; c < 4; ++c) {
+                for (int c = 0; c < 6; ++c) {
                     wb.tri(a0 + c, a0 + c + 1, b0 + c);
                     wb.tri(a0 + c + 1, b0 + c + 1, b0 + c);
                 }
@@ -262,10 +841,12 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                 if (wb.v.size() / 3 > 60000) break;
                 float hsz = L.size * 0.5f + 0.6f;
                 // r = 0 (open water): FS_WATER uses true physical depth vDepth for smooth curved shoreline & shoreline-only foam
-                unsigned short a0 = wb.add({L.x - hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
-                wb.add({L.x + hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
-                wb.add({L.x + hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
-                wb.add({L.x - hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
+                // (g = 255 marks the sea: swell, surf on the shore, deep ocean colour)
+                const unsigned char sg = L.sea ? 255 : 0;
+                unsigned short a0 = wb.add({L.x - hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, sg, 0, 255});
+                wb.add({L.x + hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, sg, 0, 255});
+                wb.add({L.x + hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, sg, 0, 255});
+                wb.add({L.x - hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, sg, 0, 255});
                 wb.tri(a0, a0 + 2, a0 + 1);
                 wb.tri(a0, a0 + 3, a0 + 2);
             }
@@ -291,234 +872,771 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
             }
         }
     }
-    // a generated world's other roads + stitched junction aprons & stop/give-way markings
+    // Generated world roads: unified 7-column ribbons + squared-off CAD junctions with hard surface cuts
     if (WM && j.lod <= 2) {
         MeshBuilder& rb = d.roads;
-        const float outerM = 3.0f, midM = 0.85f, edgeM = 0.25f;
-        auto surfCol = [](int surf, int cls, bool nearJunc) -> Color {
-            unsigned char r = surf == wmap::SurfGravel ? 255 : 0;
-            unsigned char g = surf == wmap::SurfDirt ? 255 : 0;
-            unsigned char b = surf == wmap::SurfCobble ? 255 : 0;
-            // Suppress road stripes inside/immediately entering a junction apron
-            unsigned char a = nearJunc ? 0 : (surf == wmap::SurfAsphalt ? (cls == wmap::RoadPrimary ? 255 : cls == wmap::RoadSecondary ? 140 : 0) : 0);
-            return {r, g, b, a};
-        };
-        auto nodeDomSurf = [&](int ni, float& maxHW) -> int {
-            maxHW = 2.5f;
-            int dom = wmap::SurfDirt;
-            if (ni < 0 || ni >= int(WM->nodes.size())) return wmap::SurfAsphalt;
-            for (int r : WM->nodes[ni].roads) {
-                const auto& RD = WM->roads[r];
-                maxHW = std::max(maxHW, wmap::roadHalfWidth(RD.cls));
-                int s = RD.pts.empty() ? wmap::SurfAsphalt : (RD.a == ni ? RD.pts.front().surface : RD.pts.back().surface);
-                if (s == wmap::SurfAsphalt || (s == wmap::SurfCobble && dom != wmap::SurfAsphalt)) dom = s;
-                else if (s == wmap::SurfGravel && dom == wmap::SurfDirt) dom = s;
-            }
-            return dom;
-        };
-        auto lerpCol = [](Color a, Color b, float t) -> Color {
-            t = std::clamp(t, 0.f, 1.f);
-            return {
-                (unsigned char)std::lround(a.r + (b.r - a.r) * t),
-                (unsigned char)std::lround(a.g + (b.g - a.g) * t),
-                (unsigned char)std::lround(a.b + (b.b - a.b) * t),
-                (unsigned char)std::lround(a.a + (b.a - a.a) * t),
-            };
-        };
-        std::map<int, std::vector<int>> segs;   // road -> segments whose midpoint is in this chunk
         const float HC = 64.f;
+        auto ground = [&](float wx, float wz) { return (fine ? F.sample(wx, wz) : F.macro(wx, wz)).h; };
+
+        // Voronoi verge clearance: clamp outward verge distance so no road's gravel/grass verge
+        // ever crosses onto an intersecting or parallel road's pavement.
+        auto vergeReach = [&](Vector3 edgePos, Vector3 outDir, int ignA, int ignB, float maxOut) -> float {
+            if (maxOut <= 0.01f) return 0.f;
+            int gx0 = int(std::floor(edgePos.x / HC)), gz0 = int(std::floor(edgePos.z / HC));
+            float lx = edgePos.x - gx0 * HC, lz = edgePos.z - gz0 * HC;
+            int dx0 = lx < 18.f ? -1 : 0, dx1 = lx > HC - 18.f ? 1 : 0;
+            int dz0 = lz < 18.f ? -1 : 0, dz1 = lz > HC - 18.f ? 1 : 0;
+            float best = maxOut;
+            for (int dz = dz0; dz <= dz1; ++dz)
+                for (int dx = dx0; dx <= dx1; ++dx) {
+                    auto it = WM->roadCells.find((int64_t(gx0 + dx) << 32) ^ int64_t(uint32_t(gz0 + dz)));
+                    if (it == WM->roadCells.end()) continue;
+                    for (const auto& rf : it->second) {
+                        if (rf.a == ignA || rf.a == ignB) continue;
+                        const auto& OR = WM->roads[rf.a];
+                        const auto& pa = OR.pts[rf.b];
+                        const auto& pb = OR.pts[rf.b + 1];
+                        if (pa.kind == 1 && pb.kind == 1) continue;
+                        float mx = 0.5f * (pa.x + pb.x), mz = 0.5f * (pa.z + pb.z);
+                        if (std::fabs(edgePos.x - mx) > 18.f || std::fabs(edgePos.z - mz) > 18.f) continue;
+                        float ohw = wmap::roadHalfWidth(OR.cls);
+                        float t0;
+                        float d0 = segDist2D(edgePos.x, edgePos.z, pa.x, pa.z, pb.x, pb.z, t0);
+                        float oy = pa.y + (pb.y - pa.y) * t0;
+                        if (std::fabs(oy - (edgePos.y - ROAD_Y_OFF)) > 3.2f) continue;
+                        if (d0 - ohw <= 0.06f) return 0.f;
+                        float px = edgePos.x + outDir.x * best, pz = edgePos.z + outDir.z * best;
+                        float t1;
+                        float d1 = segDist2D(px, pz, pa.x, pa.z, pb.x, pb.z, t1);
+                        if (d1 - ohw >= best + 0.06f) continue;
+                        // Binary search largest s in [0, best] staying on our side of the Voronoi bisector
+                        float lo = 0.f, hi = best;
+                        for (int itB = 0; itB < 6; ++itB) {
+                            float mid = 0.5f * (lo + hi);
+                            float qx = edgePos.x + outDir.x * mid, qz = edgePos.z + outDir.z * mid;
+                            float tm;
+                            float dm = segDist2D(qx, qz, pa.x, pa.z, pb.x, pb.z, tm);
+                            if (dm - ohw >= mid + 0.06f) lo = mid;
+                            else hi = mid;
+                        }
+                        best = lo;
+                        if (best <= 0.02f) return 0.f;
+                    }
+                }
+            return best;
+        };
+
+        auto groundNormal = [&](float wx, float wz) {
+            float hx = ground(wx - 1.f, wz) - ground(wx + 1.f, wz);
+            float hz = ground(wx, wz - 1.f) - ground(wx, wz + 1.f);
+            return Vector3Normalize({hx, 2.f, hz});
+        };
+
+        struct VergePt {
+            Vector3 pos;
+            int ignA = -1, ignB = -1;
+            bool forceZero = false;
+            bool onBridge = false;
+        };
+
+        // Helper: emit a clean 3-column exterior verge strip (pavement edge -> gravel -> grass)
+        // along a CCW exterior boundary chain E[0..S-1], matching adjacent road ribbon verges.
+        auto emitExteriorVerge = [&](const std::vector<VergePt>& E, Vector3 startOut, Vector3 endOut,
+                                     bool useStartOut, bool useEndOut, Vector3 surfNrm, Color col) {
+            if (E.size() < 2 || rb.v.size() / 3 > 60000) return;
+            const size_t n = E.size();
+            std::vector<Vector3> outN(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (i == 0 && useStartOut) { outN[i] = startOut; continue; }
+                if (i + 1 == n && useEndOut) { outN[i] = endOut; continue; }
+                Vector3 nSum{0, 0, 0};
+                if (i > 0) {
+                    float dx = E[i].pos.x - E[i - 1].pos.x, dz = E[i].pos.z - E[i - 1].pos.z, dl = std::hypot(dx, dz);
+                    if (dl > 1e-4f) nSum = Vector3Add(nSum, {-dz / dl, 0.f, dx / dl});
+                }
+                if (i + 1 < n) {
+                    float dx = E[i + 1].pos.x - E[i].pos.x, dz = E[i + 1].pos.z - E[i].pos.z, dl = std::hypot(dx, dz);
+                    if (dl > 1e-4f) nSum = Vector3Add(nSum, {-dz / dl, 0.f, dx / dl});
+                }
+                float nl = std::hypot(nSum.x, nSum.z);
+                outN[i] = nl > 1e-4f ? Vector3{nSum.x / nl, 0.f, nSum.z / nl} : Vector3{1, 0, 0};
+            }
+            unsigned short base = (unsigned short)(rb.v.size() / 3);
+            for (size_t i = 0; i < n; ++i) {
+                float maxO = E[i].forceZero ? 0.f
+                           : E[i].onBridge  ? 0.22f
+                           : vergeReach(E[i].pos, outN[i], E[i].ignA, E[i].ignB, VERGE_OUT);
+                float midO = std::min(VERGE_MID, maxO);
+                Vector3 p0 = E[i].pos;
+                Vector3 p1 = Vector3Add(p0, Vector3Scale(outN[i], midO));
+                Vector3 p2 = Vector3Add(p0, Vector3Scale(outN[i], maxO));
+                Vector3 n1 = surfNrm, n2 = surfNrm;
+                if (E[i].onBridge) {
+                    p1.y = p2.y = p0.y - 0.08f;
+                } else {
+                    if (midO > 0.02f) {
+                        float ty1 = ground(p1.x, p1.z) + 0.035f;
+                        p1.y = std::min(p0.y - 0.04f, std::max(ty1, p0.y - 0.12f));
+                        n1 = Vector3Normalize(Vector3Lerp(surfNrm, groundNormal(p1.x, p1.z), 0.5f));
+                    }
+                    if (maxO > 0.02f) {
+                        float ty2 = ground(p2.x, p2.z) + 0.035f;
+                        p2.y = maxO < VERGE_MID + 0.05f ? std::min(p0.y - 0.04f, std::max(ty2, p0.y - 0.12f)) : ty2;
+                        n2 = groundNormal(p2.x, p2.z);
+                    }
+                }
+                float uvMid = E[i].onBridge ? 0.14f : midO;
+                float uvOut = E[i].onBridge ? 0.16f : maxO;
+                rb.add(p0, surfNrm, {0.f, JUNC_UV_V}, col);
+                rb.add(p1, n1, {uvMid, JUNC_UV_V}, col);
+                rb.add(p2, n2, {uvOut, JUNC_UV_V}, col);
+            }
+            for (size_t i = 0; i + 1 < n; ++i) {
+                unsigned short a0 = base + i * 3, b0 = base + (i + 1) * 3;
+                addTriUp(rb, a0, a0 + 1, b0);
+                addTriUp(rb, b0, a0 + 1, b0 + 1);
+                addTriUp(rb, a0 + 1, a0 + 2, b0 + 1);
+                addTriUp(rb, b0 + 1, a0 + 2, b0 + 2);
+            }
+        };
+
+        // Helper: emit a 3-ray exterior corner verge fan ONLY at obtuse/convex corners (Delta > ~97 deg)
+        // where dirA and dirB diverge strictly outward away from both roads. At acute/right inner corners,
+        // the two roads' Voronoi-clamped verges already meet cleanly in the V-gore with zero gap.
+        auto emitCornerVergeFan = [&](Vector3 C, Vector3 dirA, Vector3 dirB, int roadA, int roadB,
+                                      bool onBridge, Vector3 surfNrm, Color col) {
+            if (onBridge || rb.v.size() / 3 > 60000) return;
+            if (Vector3DotProduct(dirA, dirB) <= 0.12f) return;
+            Vector3 mid = Vector3Add(dirA, dirB);
+            float ml = std::hypot(mid.x, mid.z);
+            if (ml < 1e-3f) return;
+            mid = {mid.x / ml, 0.f, mid.z / ml};
+            Vector3 dirs[3] = {dirA, mid, dirB};
+            int ignAs[3] = {roadA, roadA, roadB};
+            int ignBs[3] = {-1,    roadB, -1};
+            unsigned short base = (unsigned short)(rb.v.size() / 3);
+            for (int r = 0; r < 3; ++r) {
+                float maxO = vergeReach(C, dirs[r], ignAs[r], ignBs[r], VERGE_OUT);
+                float midO = std::min(VERGE_MID, maxO);
+                Vector3 p1 = Vector3Add(C, Vector3Scale(dirs[r], midO));
+                Vector3 p2 = Vector3Add(C, Vector3Scale(dirs[r], maxO));
+                Vector3 n1 = surfNrm, n2 = surfNrm;
+                if (midO > 0.02f) {
+                    float ty1 = ground(p1.x, p1.z) + 0.035f;
+                    p1.y = std::min(C.y - 0.04f, std::max(ty1, C.y - 0.12f));
+                    n1 = Vector3Normalize(Vector3Lerp(surfNrm, groundNormal(p1.x, p1.z), 0.5f));
+                }
+                if (maxO > 0.02f) {
+                    float ty2 = ground(p2.x, p2.z) + 0.035f;
+                    p2.y = maxO < VERGE_MID + 0.05f ? std::min(C.y - 0.04f, std::max(ty2, C.y - 0.12f)) : ty2;
+                    n2 = groundNormal(p2.x, p2.z);
+                }
+                rb.add(C, surfNrm, {0.f, JUNC_UV_V}, col);
+                rb.add(p1, n1, {midO, JUNC_UV_V}, col);
+                rb.add(p2, n2, {maxO, JUNC_UV_V}, col);
+            }
+            for (int r = 0; r < 2; ++r) {
+                unsigned short a0 = base + r * 3, b0 = base + (r + 1) * 3;
+                addTriUp(rb, a0, a0 + 1, b0 + 1);
+                addTriUp(rb, a0 + 1, a0 + 2, b0 + 1);
+                addTriUp(rb, b0 + 1, a0 + 2, b0 + 2);
+            }
+        };
+
+        // Gather all unique roads whose segments appear near this chunk
+        std::vector<int> chunkRoads;
         for (int gz = int(std::floor(z0 / HC)) - 1; gz <= int(std::floor((z0 + CS) / HC)) + 1; ++gz)
             for (int gx = int(std::floor(x0 / HC)) - 1; gx <= int(std::floor((x0 + CS) / HC)) + 1; ++gx) {
                 auto it = WM->roadCells.find((int64_t(gx) << 32) ^ int64_t(uint32_t(gz)));
                 if (it == WM->roadCells.end()) continue;
-                for (const auto& r : it->second) {
-                    const auto& a = WM->roads[r.a].pts[r.b];
-                    const auto& bb = WM->roads[r.a].pts[r.b + 1];
-                    float mx = 0.5f * (a.x + bb.x), mz = 0.5f * (a.z + bb.z);
-                    if (mx < x0 || mx >= x0 + CS || mz < z0 || mz >= z0 + CS) continue;
-                    // Only skip segments running directly along the ridden road (both ends on it),
-                    // so incoming branch roads always reach all the way into the junction apron.
-                    if (C.roadDistance(a.x, a.z) < 2.0f && C.roadDistance(bb.x, bb.z) < 2.0f) continue;
-                    segs[r.a].push_back(r.b);
-                }
+                for (const auto& r : it->second) chunkRoads.push_back(r.a);
             }
-        const auto rbridges = F.bridgesNear(x0 + CS / 2, z0 + CS / 2, CS);
-        auto ground = [&](float wx, float wz) { return (fine ? F.sample(wx, wz) : F.macro(wx, wz)).h; };
-        for (auto& [rid, list] : segs) {
+        std::sort(chunkRoads.begin(), chunkRoads.end());
+        chunkRoads.erase(std::unique(chunkRoads.begin(), chunkRoads.end()), chunkRoads.end());
+
+        // Cache JunctionSpec per 3+ way node touched by this chunk
+        std::unordered_map<int, JunctionSpec> jcache;
+        auto getJunc = [&](int ni) -> const JunctionSpec& {
+            auto it = jcache.find(ni);
+            if (it != jcache.end()) return it->second;
+            return jcache.emplace(ni, computeJunction(*WM, ni)).first->second;
+        };
+
+        // 1. Emit trimmed 7-column road ribbons (all roads of the world, unified — no road_ duplicate)
+        for (int rid : chunkRoads) {
+            if (rb.v.size() / 3 > 56000) break;
             const auto& RD = WM->roads[rid];
-            const auto& P = RD.pts;
-            const float rhw = wmap::roadHalfWidth(RD.cls);
+            if (RD.pts.size() < 2) continue;
+            RoadCurve curve;
+            curve.init(RD);
+            if (curve.total < 0.5f) continue;
+
+            const float hw = wmap::roadHalfWidth(RD.cls);
+            const float W = 2.f * hw;
             const bool juncA = RD.a >= 0 && WM->nodes[RD.a].roads.size() >= 3;
             const bool juncB = RD.b >= 0 && WM->nodes[RD.b].roads.size() >= 3;
-            float maxHWA = rhw, maxHWB = rhw;
-            const int domA = nodeDomSurf(RD.a, maxHWA);
-            const int domB = nodeDomSurf(RD.b, maxHWB);
-            std::sort(list.begin(), list.end());
-            list.erase(std::unique(list.begin(), list.end()), list.end());
-            size_t s0 = 0;
-            while (s0 < list.size()) {
-                size_t s1 = s0;
-                while (s1 + 1 < list.size() && list[s1 + 1] == list[s1] + 1) ++s1;
-                if (rb.v.size() / 3 > 56000) break;
-                int first = list[s0], last = list[s1] + 1;
-                unsigned short base = (unsigned short)(rb.v.size() / 3);
-                Vector3 prevPts[6]{};
-                bool havePrev = false;
-                for (int i = first; i <= last; ++i) {
-                    const auto& p = P[i];
-                    const auto& pa = P[std::max(0, i - 1)];
-                    const auto& pb = P[std::min(int(P.size()) - 1, i + 1)];
-                    float hd = std::atan2(pb.x - pa.x, pb.z - pa.z);
-                    float gl = std::hypot(pb.x - pa.x, pb.z - pa.z);
-                    float grade = gl > 0.1f ? (pb.y - pa.y) / gl : 0.f;
-                    Vector3 r = rightOf(hd);
-                    Vector3 f = Vector3Normalize({std::sin(hd), grade, std::cos(hd)});
-                    float dA = RD.a >= 0 ? std::hypot(p.x - WM->nodes[RD.a].x, p.z - WM->nodes[RD.a].z) : 1e9f;
-                    float dB = RD.b >= 0 ? std::hypot(p.x - WM->nodes[RD.b].x, p.z - WM->nodes[RD.b].z) : 1e9f;
-                    float dJ = 1e9f;
-                    if (juncA) dJ = std::min(dJ, dA);
-                    if (juncB) dJ = std::min(dJ, dB);
-                    // Smoothly widen narrow branches & blend their surface material into the meeting road over 14 m
-                    float blendA = smooth(maxHWA + 14.f, maxHWA + 0.5f, dA);
-                    float blendB = smooth(maxHWB + 14.f, maxHWB + 0.5f, dB);
-                    float flareA = smooth(maxHWA + 8.f, maxHWA, dA);
-                    float flareB = smooth(maxHWB + 8.f, maxHWB, dB);
-                    float curHW = std::max(rhw + (maxHWA - rhw) * flareA, rhw + (maxHWB - rhw) * flareB);
-                    const float W = 2.f * curHW;
-                    const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
-                    const bool inApron = dJ < std::max(maxHWA, maxHWB) + 2.2f;
-                    Vector3 c{p.x, p.y + (inApron ? 0.010f : 0.015f), p.z};
-                    bool deck = p.kind != 0;
-                    Vector3 pts[6];
-                    for (int k = 0; k < 6; ++k) {
-                        float off = (us[k] - 0.5f) * W;
-                        Vector3 q = Vector3Add(c, Vector3Scale(r, off));
-                        float ao = std::fabs(off);
-                        // Tuck road verges below the junction apron so shoulders never cut across intersecting asphalt
-                        if (inApron && ao > curHW + edgeM + 0.01f) q.y = c.y - 0.09f;
-                        else if (deck && ao > curHW + edgeM + 0.01f) q.y = c.y - 0.03f;
-                        else if (ao > curHW + edgeM + 0.01f) {
-                            float ty = ground(q.x, q.z) + 0.035f;
-                            if (ao < curHW + midM + 0.01f) q.y = std::min(c.y - 0.04f, std::max(ty, c.y - 0.12f));
-                            else q.y = ty;
-                        }
-                        // Anti-fold guard on tight bends: never let inner edge fold behind previous row
-                        if (havePrev) {
-                            Vector3 dp = Vector3Subtract(q, prevPts[k]);
-                            float along = dp.x * f.x + dp.z * f.z;
-                            if (along < 0.05f) {
-                                float push = 0.05f - along;
-                                q.x += f.x * push;
-                                q.z += f.z * push;
+            float trimA = 0.f, trimB = 0.f;
+            float yLA = 0.f, yRA = 0.f, yLB = 0.f, yRB = 0.f;
+            bool warpA = false, warpB = false;
+            if (juncA) {
+                const auto& J = getJunc(RD.a);
+                if (const auto* br = J.findBranch(rid, true)) {
+                    trimA = br->trim;
+                    yLA = br->yEdgeL;
+                    yRA = br->yEdgeR;
+                    warpA = true;
+                }
+            }
+            if (juncB) {
+                const auto& J = getJunc(RD.b);
+                if (const auto* br = J.findBranch(rid, false)) {
+                    trimB = br->trim;
+                    // fromA==false looks backward along RD, so branch left/right flip relative to RD forward
+                    yLA = warpA ? yLA : 0.f;
+                    yLB = br->yEdgeR;
+                    yRB = br->yEdgeL;
+                    warpB = true;
+                }
+            }
+            if (trimA + trimB >= curve.total - 0.3f) continue;
+
+            // Build sorted arc-length stations from trimA to (total - trimB)
+            const float dEnd = curve.total - trimB;
+            std::vector<float> ds;
+            ds.reserve(RD.pts.size() + 8);
+            ds.push_back(trimA);
+            for (float extra : {trimA + 2.5f, trimA + 5.5f, dEnd - 5.5f, dEnd - 2.5f})
+                if (extra > trimA + 0.6f && extra < dEnd - 0.6f) ds.push_back(extra);
+            for (size_t i = 0; i < curve.s.size(); ++i)
+                if (curve.s[i] > trimA + 0.35f && curve.s[i] < dEnd - 0.35f) ds.push_back(curve.s[i]);
+            ds.push_back(dEnd);
+            std::sort(ds.begin(), ds.end());
+            // Deduplicate stations closer than 0.25 m
+            {
+                std::vector<float> clean;
+                clean.reserve(ds.size());
+                for (float v : ds) if (clean.empty() || v - clean.back() > 0.25f) clean.push_back(v);
+                if (clean.size() >= 2) clean.back() = dEnd;
+                ds.swap(clean);
+            }
+            if (ds.size() < 2) continue;
+
+            // Pre-sample every station
+            struct St {
+                RoadCurve::Sample sm;
+                float d;
+                Vector3 pts[7];
+                float us[7];
+                Color col;
+            };
+            std::vector<St> st(ds.size());
+            for (size_t i = 0; i < ds.size(); ++i) {
+                float d0 = ds[i];
+                st[i].d = d0;
+                st[i].sm = curve.at(true, d0);
+                // Match exact road surface at endpoints & interior
+                const auto& sm = st[i].sm;
+                Vector3 c{sm.pos.x, sm.pos.y + ROAD_Y_OFF, sm.pos.z};
+                // Smooth cross-slope edge warping over 10 m from each junction seam
+                float eLY = c.y, eRY = c.y;
+                if (warpA && d0 - trimA < 10.f) {
+                    float w = 1.f - smooth(0.f, 10.f, d0 - trimA);
+                    eLY += (yLA - c.y) * w;
+                    eRY += (yRA - c.y) * w;
+                }
+                if (warpB && dEnd - d0 < 10.f) {
+                    float w = 1.f - smooth(0.f, 10.f, dEnd - d0);
+                    eLY += (yLB - c.y) * w;
+                    eRY += (yRB - c.y) * w;
+                }
+
+                Vector3 pL = Vector3Add(c, Vector3Scale(sm.left, hw)); pL.y = eLY;
+                Vector3 pR = Vector3Add(c, Vector3Scale(sm.right, hw)); pR.y = eRY;
+                float midL = VERGE_MID, outL = VERGE_OUT, midR = VERGE_MID, outR = VERGE_OUT;
+                if (sm.kind == 2) {
+                    // Bridge deck: tight curb onto the concrete slab — never overhang grass off bridge sides
+                    midL = outL = midR = outR = 0.24f;
+                } else if (sm.kind == 1) {
+                    // Tunnel: level gravel shoulders inside tunnel walls
+                    midL = 0.85f; outL = 1.35f;
+                    midR = 0.85f; outR = 1.35f;
+                } else {
+                    float maxV = VERGE_OUT;
+                    // Smoothly narrow the grass verge over 5 m before a bridge abutment so it tucks cleanly into the bank
+                    if ((d0 + 5.f < curve.total && curve.at(true, d0 + 5.f).kind == 2)
+                     || (d0 - 5.f > 0.f && curve.at(true, d0 - 5.f).kind == 2)) {
+                        float dBr = 5.f;
+                        for (float probe : {1.f, 2.f, 3.f, 4.f, 5.f}) {
+                            if ((d0 + probe < curve.total && curve.at(true, d0 + probe).kind == 2)
+                             || (d0 - probe > 0.f && curve.at(true, d0 - probe).kind == 2)) {
+                                dBr = probe;
+                                break;
                             }
                         }
-                        pts[k] = q;
+                        maxV = 0.24f + (VERGE_OUT - 0.24f) * smooth(0.5f, 5.f, dBr);
                     }
-                    Color col = surfCol(p.surface, p.cls, dJ < curHW + 4.5f);
-                    if (blendA > 0.01f && domA != p.surface) col = lerpCol(col, surfCol(domA, p.cls, true), blendA);
-                    if (blendB > 0.01f && domB != p.surface) col = lerpCol(col, surfCol(domB, p.cls, true), blendB);
-                    for (int k = 0; k < 6; ++k) {
-                        Vector3 acrossV = Vector3Subtract(pts[std::min(5, k + 1)], pts[std::max(0, k - 1)]);
-                        Vector3 nn = Vector3Normalize(Vector3CrossProduct(acrossV, f));
-                        if (nn.y < 0) nn = Vector3Negate(nn);
-                        rb.add(pts[k], nn, {us[k], i * 5.f}, col);
-                        prevPts[k] = pts[k];
-                    }
-                    havePrev = true;
+                    outL = vergeReach(pL, sm.left, rid, -1, maxV);
+                    midL = std::min(VERGE_MID, outL);
+                    outR = vergeReach(pR, sm.right, rid, -1, maxV);
+                    midR = std::min(VERGE_MID, outR);
                 }
-                int rows = last - first + 1;
-                for (int i = 0; i < rows - 1; ++i)
-                    for (int k = 0; k < 5; ++k) {
-                        unsigned short a0 = base + i * 6 + k, a1 = a0 + 1, b0 = base + (i + 1) * 6 + k, b1 = b0 + 1;
-                        rb.tri(a0, a1, b0);
-                        rb.tri(b0, a1, b1);
-                    }
-                s0 = s1 + 1;
+
+                Vector3 q0 = Vector3Add(pL, Vector3Scale(sm.left, outL));
+                Vector3 q1 = Vector3Add(pL, Vector3Scale(sm.left, midL));
+                Vector3 q5 = Vector3Add(pR, Vector3Scale(sm.right, midR));
+                Vector3 q6 = Vector3Add(pR, Vector3Scale(sm.right, outR));
+
+                if (sm.kind == 2) {
+                    q0.y = q1.y = pL.y - 0.09f;
+                    q5.y = q6.y = pR.y - 0.09f;
+                } else if (sm.kind == 1) {
+                    q0.y = q1.y = pL.y - 0.03f;
+                    q5.y = q6.y = pR.y - 0.03f;
+                } else {
+                    auto vergeY = [&](Vector3& q, float baseY, float off) {
+                        if (off <= 0.02f) { q.y = baseY; return; }
+                        float ty = ground(q.x, q.z) + 0.035f;
+                        if (off < VERGE_MID + 0.05f) q.y = std::min(baseY - 0.04f, std::max(ty, baseY - 0.12f));
+                        else q.y = ty;
+                    };
+                    vergeY(q1, pL.y, midL);
+                    vergeY(q0, pL.y, outL);
+                    vergeY(q5, pR.y, midR);
+                    vergeY(q6, pR.y, outR);
+                }
+
+                st[i].pts[0] = q0; st[i].pts[1] = q1; st[i].pts[2] = pL; st[i].pts[3] = c;
+                st[i].pts[4] = pR; st[i].pts[5] = q5; st[i].pts[6] = q6;
+                // Bridge u clamped inside curb so FS_ROAD never paints grass on bridge decks
+                float uOutL = sm.kind == 2 ? -0.16f / W : -outL / W;
+                float uMidL = sm.kind == 2 ? -0.14f / W : -midL / W;
+                float uMidR = sm.kind == 2 ? 1.f + 0.14f / W : 1.f + midR / W;
+                float uOutR = sm.kind == 2 ? 1.f + 0.16f / W : 1.f + outR / W;
+                st[i].us[0] = uOutL; st[i].us[1] = uMidL; st[i].us[2] = 0.f; st[i].us[3] = 0.5f;
+                st[i].us[4] = 1.f;   st[i].us[5] = uMidR; st[i].us[6] = uOutR;
+
+                // Fade lane stripes cleanly over 3 m entering any 3+ way junction
+                float pScale = 1.f;
+                if (juncA) pScale = std::min(pScale, smooth(0.f, 3.f, d0 - trimA));
+                if (juncB) pScale = std::min(pScale, smooth(0.f, 3.f, dEnd - d0));
+                st[i].col = roadSurfCol(sm.surf, RD.cls, pScale);
+            }
+
+            // Emit segments owned by this chunk (midpoint inside [x0, x0+CS) x [z0, z0+CS));
+            // break strips at surface changes so different surfaces are always a hard cut.
+            auto emitRow = [&](const St& row, Color colOverride, const Vector3& f3) {
+                unsigned short base = (unsigned short)(rb.v.size() / 3);
+                Vector3 roadAcross = Vector3Subtract(row.pts[4], row.pts[2]);
+                Vector3 roadN = Vector3CrossProduct(roadAcross, f3);
+                roadN = Vector3LengthSqr(roadN) > 1e-8f ? Vector3Normalize(roadN) : Vector3{0.f, 1.f, 0.f};
+                if (roadN.y < 0.f) roadN = Vector3Negate(roadN);
+                for (int k = 0; k < 7; ++k) {
+                    Vector3 acrossV = Vector3Subtract(row.pts[std::min(6, k + 1)], row.pts[std::max(0, k - 1)]);
+                    Vector3 cv = Vector3CrossProduct(acrossV, f3);
+                    Vector3 nn = Vector3LengthSqr(cv) > 1e-8f ? Vector3Normalize(cv) : roadN;
+                    if (nn.y < 0.f) nn = Vector3Negate(nn);
+                    rb.add(row.pts[k], nn, {row.us[k], row.d}, colOverride);
+                }
+                return base;
+            };
+
+            bool havePrev = false;
+            int prevSurf = -1;
+            unsigned short prevBase = 0;
+            for (size_t i = 0; i + 1 < st.size(); ++i) {
+                float mx = 0.5f * (st[i].pts[3].x + st[i + 1].pts[3].x);
+                float mz = 0.5f * (st[i].pts[3].z + st[i + 1].pts[3].z);
+                if (mx < x0 || mx >= x0 + CS || mz < z0 || mz >= z0 + CS) { havePrev = false; continue; }
+                if (rb.v.size() / 3 > 58000) break;
+
+                // Segment surface = st[i].sm.surf (hard cut at st[i+1] if surface changes!)
+                int segSurf = st[i].sm.surf;
+                Vector3 df = Vector3Subtract(st[i + 1].pts[3], st[i].pts[3]);
+                float dl = Vector3Length(df);
+                Vector3 f3 = dl > 1e-4f ? Vector3Scale(df, 1.f / dl) : st[i].sm.fwd;
+                Color c0 = st[i].col;
+                Color c1 = (st[i + 1].sm.surf == segSurf) ? st[i + 1].col : Color{c0.r, c0.g, c0.b, st[i + 1].col.a};
+
+                if (!havePrev || prevSurf != segSurf) {
+                    prevBase = emitRow(st[i], c0, f3);
+                }
+                unsigned short nextBase = emitRow(st[i + 1], c1, f3);
+                for (int k = 0; k < 6; ++k) {
+                    rb.tri(prevBase + k, prevBase + k + 1, nextBase + k);
+                    rb.tri(nextBase + k, prevBase + k + 1, nextBase + k + 1);
+                }
+                prevBase = nextBase;
+                prevSurf = segSurf;
+                havePrev = (st[i + 1].sm.surf == segSurf);
             }
         }
-        // Stitched junction apron pads + stop/give-way markings for every 3+ way junction in this chunk
+
+        // 2. Emit squared-off polygonal junctions + hard-cut minor connectors for every 3+ way node in this chunk
         for (size_t ni = 0; ni < WM->nodes.size(); ++ni) {
             const auto& nd = WM->nodes[ni];
             if (nd.roads.size() < 3) continue;
             if (nd.x < x0 || nd.x >= x0 + CS || nd.z < z0 || nd.z >= z0 + CS) continue;
             if (rb.v.size() / 3 > 58000) break;
-            float maxHW = 2.5f;
-            int bestCls = wmap::RoadGravel;
-            int domSurf = wmap::SurfDirt;
-            for (int r : nd.roads) {
-                const auto& RD = WM->roads[r];
-                maxHW = std::max(maxHW, wmap::roadHalfWidth(RD.cls));
-                bestCls = std::min(bestCls, RD.cls);
-                int s = RD.pts.empty() ? wmap::SurfAsphalt : (RD.a == int(ni) ? RD.pts.front().surface : RD.pts.back().surface);
-                if (s == wmap::SurfAsphalt || (s == wmap::SurfCobble && domSurf != wmap::SurfAsphalt)) domSurf = s;
-                else if (s == wmap::SurfGravel && domSurf == wmap::SurfDirt) domSurf = s;
+
+            const JunctionSpec& J = getJunc(int(ni));
+            if (!J.valid || J.hub.size() < 2) continue;
+            const size_t H = J.hub.size();
+            const Color hubCol = roadSurfCol(J.hubSurf, J.bestCls, 0.f);
+            // Fit local tilted surface normal from incident branches over the first 5 m so sloped junctions shade seamlessly
+            Vector3 hubNrm{0.f, 1.f, 0.f};
+            {
+                double sxx = 0, sxz = 0, szz = 0, sxy = 0, szy = 0;
+                for (const auto& br : J.hub) {
+                    auto sm = br.curve.at(br.fromA, std::min(5.f, br.len * 0.5f));
+                    double dx = sm.pos.x - nd.x, dz = sm.pos.z - nd.z, dy = sm.pos.y - nd.y;
+                    sxx += dx * dx; sxz += dx * dz; szz += dz * dz; sxy += dx * dy; szy += dz * dy;
+                }
+                double det = sxx * szz - sxz * sxz;
+                if (det > 1e-2) {
+                    float gx = std::clamp(float((szz * sxy - sxz * szy) / det), -0.25f, 0.25f);
+                    float gz = std::clamp(float((sxx * szy - sxz * sxy) / det), -0.25f, 0.25f);
+                    hubNrm = Vector3Normalize({-gx, 1.f, -gz});
+                }
             }
-            const float rHub = maxHW + 1.35f;
-            const float rOut = rHub + 2.8f;
-            const float cy = nd.y + 0.032f;
-            const Color hubCol = surfCol(domSurf, bestCls, true);
-            const int SEG = 20;
-            unsigned short cIdx = rb.add({nd.x, cy, nd.z}, {0, 1, 0}, {0.5f, 0.f}, hubCol);
-            unsigned short ring0 = (unsigned short)(rb.v.size() / 3);
-            for (int s = 0; s < SEG; ++s) {
-                float ang = 6.2831853f * s / SEG;
-                float ca = std::cos(ang), sa = std::sin(ang);
-                float hx = nd.x + ca * rHub, hz = nd.z + sa * rHub;
-                float ox = nd.x + ca * rOut, oz = nd.z + sa * rOut;
-                float oy = ground(ox, oz) + 0.02f;
-                rb.add({hx, cy - 0.004f, hz}, {0, 1, 0}, {0.5f, 0.f}, hubCol);
-                rb.add({ox, std::min(cy - 0.05f, oy), oz}, {0, 1, 0}, {1.42f, 0.f}, hubCol);
-            }
-            for (int s = 0; s < SEG; ++s) {
-                unsigned short i0 = ring0 + 2 * s;
-                unsigned short i1 = ring0 + 2 * ((s + 1) % SEG);
-                rb.tri(cIdx, i1, i0);
-                rb.tri(i0, i1, i0 + 1);
-                rb.tri(i1, i1 + 1, i0 + 1);
-            }
-            // Simplified stop / give-way line across each paved approach branch just outside the apron
-            if (domSurf == wmap::SurfAsphalt) {
-                for (int r : nd.roads) {
-                    const auto& RD = WM->roads[r];
-                    if (RD.pts.size() < 3) continue;
-                    const bool fromA = RD.a == int(ni);
-                    const int srf = fromA ? RD.pts.front().surface : RD.pts.back().surface;
-                    if (srf != wmap::SurfAsphalt) continue;
-                    // Find point along the road at distance rHub + 1.1 m from the junction center
-                    float targetD = rHub + 1.1f, acc = 0.f;
-                    Vector3 bp{nd.x, cy, nd.z}, dir{0, 0, 1};
-                    bool found = false;
-                    for (size_t k = 1; k < RD.pts.size(); ++k) {
-                        size_t i0 = fromA ? k - 1 : RD.pts.size() - k;
-                        size_t i1 = fromA ? k : RD.pts.size() - 1 - k;
-                        float dl = std::hypot(RD.pts[i1].x - RD.pts[i0].x, RD.pts[i1].z - RD.pts[i0].z);
-                        if (acc + dl >= targetD && dl > 1e-3f) {
-                            float t = (targetD - acc) / dl;
-                            bp = {RD.pts[i0].x + (RD.pts[i1].x - RD.pts[i0].x) * t,
-                                  RD.pts[i0].y + (RD.pts[i1].y - RD.pts[i0].y) * t + 0.028f,
-                                  RD.pts[i0].z + (RD.pts[i1].z - RD.pts[i0].z) * t};
-                            dir = Vector3Normalize({RD.pts[i1].x - RD.pts[i0].x, 0.f, RD.pts[i1].z - RD.pts[i0].z});
-                            found = true;
-                            break;
+
+            // Helper: extract ordered boundary points along gap[a] from trim[a] to trim[b],
+            // tagged as exterior (u=0) or hard-cut mouth (u=-0.35), and emit exterior verges.
+            struct GapEdgePt { Vector3 pos; float u; };
+            auto buildGapBoundary = [&](size_t a) -> std::vector<GapEdgePt> {
+                size_t b = (a + 1) % H;
+                const auto& ha = J.hub[a];
+                const auto& hb = J.hub[b];
+                const auto& gap = J.gaps[a];
+                const auto& G = gap.gamma;
+                auto smA = ha.curve.at(ha.fromA, ha.trim);
+                auto smB = hb.curve.at(hb.fromA, hb.trim);
+                Vector3 pStart = Vector3Add(smA.pos, Vector3Scale(smA.left, ha.hw)); pStart.y = ha.yEdgeL;
+                Vector3 pEnd   = Vector3Add(smB.pos, Vector3Scale(smB.right, hb.hw)); pEnd.y = hb.yEdgeR;
+                const bool acuteCorner = !gap.straight && Vector3DotProduct(smA.left, smB.right) <= 0.12f;
+                const bool brA = smA.kind == 2, brB = smB.kind == 2;
+
+                // Locate sStart and sEnd along G corresponding to ha.trim (owner 0) and hb.trim (owner 2)
+                float sCorner = 0.f;
+                for (const auto& gp : G) if (gp.owner == 1) { sCorner = gp.s; break; }
+                float sStart = sCorner;
+                if (ha.trim > gap.tL + 0.05f) {
+                    for (size_t k = 0; k + 1 < G.size(); ++k) {
+                        if (G[k].owner == 0 && (G[k + 1].owner == 0 || G[k + 1].owner == 1)) {
+                            float d0 = G[k].distOnBranch;
+                            float d1 = G[k + 1].owner == 0 ? G[k + 1].distOnBranch : gap.tL;
+                            if (ha.trim <= d0 + 1e-3f && ha.trim >= d1 - 1e-3f && d0 > d1 + 1e-4f) {
+                                float f = std::clamp((d0 - ha.trim) / (d0 - d1), 0.f, 1.f);
+                                sStart = G[k].s + (G[k + 1].s - G[k].s) * f;
+                                break;
+                            }
                         }
-                        acc += dl;
                     }
-                    if (!found) continue;
-                    Vector3 rt{dir.z, 0.f, -dir.x};
-                    float bhw = wmap::roadHalfWidth(RD.cls) - 0.35f;
-                    // Minor branch gets a dashed give-way bar (-200), major branch gets a solid stop bar (-100)
-                    float markV = RD.cls > bestCls ? -200.f : -100.f;
-                    float barThick = 0.38f;
-                    Vector3 p00 = Vector3Add(bp, Vector3Add(Vector3Scale(rt, -bhw), Vector3Scale(dir, -barThick * 0.5f)));
-                    Vector3 p10 = Vector3Add(bp, Vector3Add(Vector3Scale(rt,  bhw), Vector3Scale(dir, -barThick * 0.5f)));
-                    Vector3 p11 = Vector3Add(bp, Vector3Add(Vector3Scale(rt,  bhw), Vector3Scale(dir,  barThick * 0.5f)));
-                    Vector3 p01 = Vector3Add(bp, Vector3Add(Vector3Scale(rt, -bhw), Vector3Scale(dir,  barThick * 0.5f)));
-                    unsigned short q0 = rb.add(p00, {0, 1, 0}, {0.f, markV}, hubCol);
-                    rb.add(p10, {0, 1, 0}, {1.f, markV}, hubCol);
-                    rb.add(p11, {0, 1, 0}, {1.f, markV}, hubCol);
-                    rb.add(p01, {0, 1, 0}, {0.f, markV}, hubCol);
-                    rb.tri(q0, q0 + 1, q0 + 2);
-                    rb.tri(q0, q0 + 2, q0 + 3);
+                }
+                float sEnd = sCorner;
+                if (hb.trim > gap.tR + 0.05f) {
+                    for (size_t k = 0; k + 1 < G.size(); ++k) {
+                        if ((G[k].owner == 1 || G[k].owner == 2) && G[k + 1].owner == 2) {
+                            float d0 = G[k].owner == 2 ? G[k].distOnBranch : gap.tR;
+                            float d1 = G[k + 1].distOnBranch;
+                            if (hb.trim >= d0 - 1e-3f && hb.trim <= d1 + 1e-3f && d1 > d0 + 1e-4f) {
+                                float f = std::clamp((hb.trim - d0) / (d1 - d0), 0.f, 1.f);
+                                sEnd = G[k].s + (G[k + 1].s - G[k].s) * f;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (sEnd < sStart) std::swap(sStart, sEnd);
+
+                // If sEnd ~= sStart (sharp squared/angled corner where pStart == C == pEnd) and no mouths:
+                // emit a clean exterior corner verge fan (only for obtuse/convex corners) and return the corner vertex.
+                if (sEnd - sStart < 0.15f && gap.mouths.empty()) {
+                    emitCornerVergeFan(gap.corner, smA.left, smB.right, ha.road, hb.road, brA || brB, hubNrm, hubCol);
+                    return {{pStart, 0.f}};
+                }
+
+                // Walk [sStart, sEnd], splitting by any hard-cut mouths [m.s0, m.s1]
+                std::vector<GapEdgePt> out;
+                auto makeVergePt = [&](Vector3 pos, int owner) -> VergePt {
+                    if (owner == 0) return {pos, ha.road, -1, false, brA};
+                    if (owner == 2) return {pos, hb.road, -1, false, brB};
+                    return {pos, ha.road, hb.road, acuteCorner, brA || brB};
+                };
+                auto appendSpan = [&](float u0, float u1, bool isMouth, bool atStart, bool atEnd) {
+                    u0 = std::clamp(u0, sStart, sEnd);
+                    u1 = std::clamp(u1, sStart, sEnd);
+                    if (u1 - u0 < 0.04f) return;
+                    std::vector<VergePt> vpts;
+                    int ow0 = 1, ow1 = 1;
+                    Vector3 p0 = sampleGamma(G, u0, &ow0);
+                    Vector3 p1 = sampleGamma(G, u1, &ow1);
+                    if (atStart && !isMouth) p0 = pStart;
+                    if (atEnd && !isMouth) p1 = pEnd;
+                    vpts.push_back(makeVergePt(p0, ow0));
+                    for (const auto& gp : G)
+                        if (gp.s > u0 + 0.08f && gp.s < u1 - 0.08f) vpts.push_back(makeVergePt(gp.pos, gp.owner));
+                    vpts.push_back(makeVergePt(p1, ow1));
+                    float uvU = isMouth ? -0.35f : 0.f;
+                    for (const auto& vp : vpts) out.push_back({vp.pos, uvU});
+                    if (!isMouth) {
+                        bool useS = atStart && (ow0 == 0);
+                        bool useE = atEnd && (ow1 == 2);
+                        emitExteriorVerge(vpts, smA.left, smB.right, useS, useE, hubNrm, hubCol);
+                    }
+                };
+
+                float cur = sStart;
+                for (const auto& m : gap.mouths) {
+                    float ms0 = std::clamp(m.s0, sStart, sEnd);
+                    float ms1 = std::clamp(m.s1, sStart, sEnd);
+                    if (ms0 > cur + 0.05f) appendSpan(cur, ms0, false, cur <= sStart + 0.05f, false);
+                    appendSpan(ms0, ms1, true, false, false);
+                    cur = std::max(cur, ms1);
+                }
+                if (sEnd > cur + 0.05f) appendSpan(cur, sEnd, false, cur <= sStart + 0.05f, true);
+                if (out.empty()) out.push_back({pStart, 0.f});
+                return out;
+            };
+
+            std::vector<std::vector<GapEdgePt>> gapChains(H);
+            for (size_t a = 0; a < H; ++a) gapChains[a] = buildGapBoundary(a);
+
+            // Emit the hub pavement polygon
+            if (H == 2) {
+                // 2-branch hub (e.g. paved through-road + 1+ hard-cut dirt/gravel branches):
+                // build a curve-following centerline strip so even sharp curves or long acute mouths stay 100% clean.
+                const auto& h0 = J.hub[0];
+                const auto& h1 = J.hub[1];
+                std::vector<Vector3> ctrPts;
+                std::vector<float> ctrU;
+                int n0 = std::max(1, int(std::ceil(h0.trim / 2.5f)));
+                for (int k = n0; k >= 1; --k) {
+                    auto sm = h0.curve.at(h0.fromA, h0.trim * float(k) / n0);
+                    ctrPts.push_back({sm.pos.x, sm.pos.y + ROAD_Y_OFF, sm.pos.z});
+                    ctrU.push_back(-h0.hw);
+                }
+                ctrPts.push_back(J.center);
+                ctrU.push_back(-0.5f * (h0.hw + h1.hw));
+                int n1 = std::max(1, int(std::ceil(h1.trim / 2.5f)));
+                for (int k = 1; k <= n1; ++k) {
+                    auto sm = h1.curve.at(h1.fromA, h1.trim * float(k) / n1);
+                    ctrPts.push_back({sm.pos.x, sm.pos.y + ROAD_Y_OFF, sm.pos.z});
+                    ctrU.push_back(-h1.hw);
+                }
+
+                std::vector<unsigned short> ctrIdx(ctrPts.size());
+                for (size_t i = 0; i < ctrPts.size(); ++i)
+                    ctrIdx[i] = rb.add(ctrPts[i], hubNrm, {ctrU[i], JUNC_UV_V}, hubCol);
+
+                auto zipSide = [&](const std::vector<GapEdgePt>& side) {
+                    if (side.empty()) return;
+                    std::vector<unsigned short> sIdx(side.size());
+                    for (size_t i = 0; i < side.size(); ++i)
+                        sIdx[i] = rb.add(side[i].pos, hubNrm, {side[i].u, JUNC_UV_V}, hubCol);
+                    std::vector<float> pC(ctrPts.size(), 0.f), pS(side.size(), 0.f);
+                    for (size_t i = 1; i < ctrPts.size(); ++i)
+                        pC[i] = pC[i - 1] + std::hypot(ctrPts[i].x - ctrPts[i - 1].x, ctrPts[i].z - ctrPts[i - 1].z);
+                    if (pC.back() > 1e-4f) for (float& v : pC) v /= pC.back();
+                    for (size_t i = 1; i < side.size(); ++i)
+                        pS[i] = pS[i - 1] + std::hypot(side[i].pos.x - side[i - 1].pos.x, side[i].pos.z - side[i - 1].pos.z);
+                    if (pS.back() > 1e-4f) for (float& v : pS) v /= pS.back();
+                    size_t ic = 0, is = 0;
+                    while (ic + 1 < ctrIdx.size() || is + 1 < sIdx.size()) {
+                        if (is + 1 >= sIdx.size() || (ic + 1 < ctrIdx.size() && pC[ic + 1] <= pS[is + 1])) {
+                            addTriUp(rb, ctrIdx[ic], ctrIdx[ic + 1], sIdx[is]);
+                            ++ic;
+                        } else {
+                            addTriUp(rb, ctrIdx[ic], sIdx[is + 1], sIdx[is]);
+                            ++is;
+                        }
+                    }
+                };
+                // gapChains[0] runs h0.left -> h1.right; gapChains[1] reversed runs h0.right -> h1.left
+                zipSide(gapChains[0]);
+                auto side1Rev = gapChains[1];
+                std::reverse(side1Rev.begin(), side1Rev.end());
+                zipSide(side1Rev);
+            } else {
+                // 3+ way hub (T-junction, Y-junction, 4-way crossroads, etc.)
+                std::vector<GapEdgePt> ring;
+                for (size_t a = 0; a < H; ++a) {
+                    const auto& ha = J.hub[a];
+                    auto sm = ha.curve.at(ha.fromA, ha.trim);
+                    Vector3 pR = Vector3Add(sm.pos, Vector3Scale(sm.right, ha.hw)); pR.y = ha.yEdgeR;
+                    Vector3 pC = {sm.pos.x, sm.pos.y + ROAD_Y_OFF, sm.pos.z};
+                    Vector3 pL = Vector3Add(sm.pos, Vector3Scale(sm.left, ha.hw));  pL.y = ha.yEdgeL;
+                    // For single-surface-distinct junctions where a branch in hub is actually a hard cut, keep solid u
+                    float uSide = ha.isHub ? 0.f : -0.35f;
+                    ring.push_back({pR, uSide});
+                    ring.push_back({pC, -ha.hw});
+                    ring.push_back({pL, uSide});
+                    for (const auto& gp : gapChains[a]) ring.push_back(gp);
+                }
+                // Check star-shapedness from J.center
+                bool star = true;
+                for (size_t k = 0; k < ring.size(); ++k) {
+                    const auto& p0 = ring[k].pos;
+                    const auto& p1 = ring[(k + 1) % ring.size()].pos;
+                    if (std::hypot(p1.x - p0.x, p1.z - p0.z) < 0.05f) continue;
+                    if (cross2D(J.center.x, J.center.z, p0.x, p0.z, p1.x, p1.z) < -0.15f) { star = false; break; }
+                }
+                std::vector<unsigned short> rIdx(ring.size());
+                for (size_t k = 0; k < ring.size(); ++k)
+                    rIdx[k] = rb.add(ring[k].pos, hubNrm, {star ? ring[k].u : -0.45f, JUNC_UV_V}, hubCol);
+                if (star) {
+                    unsigned short ctrIdx = rb.add(J.center, hubNrm, {-J.maxHW, JUNC_UV_V}, hubCol);
+                    for (size_t k = 0; k < rIdx.size(); ++k)
+                        addTriUp(rb, ctrIdx, rIdx[k], rIdx[(k + 1) % rIdx.size()]);
+                } else {
+                    triangulatePolyXZ(rb, rIdx);
+                }
+            }
+
+            // 3. Emit hard-cut minor branch connectors (different surface meeting the hub edge flush!)
+            for (const auto& m : J.minor) {
+                if (m.mouthPts.size() < 2 || rb.v.size() / 3 > 60000) continue;
+                const Color mCol = roadSurfCol(m.surf, m.cls, 0.f);
+                auto sm = m.curve.at(m.fromA, m.trim);
+                auto smPrev = m.curve.at(m.fromA, std::max(0.f, m.trim - 2.f));
+                Vector3 mFwd3 = Vector3Subtract(sm.pos, smPrev.pos);
+                float mFl = Vector3Length(mFwd3);
+                Vector3 mNrm = hubNrm;
+                if (mFl > 0.05f) {
+                    Vector3 cv = Vector3CrossProduct(sm.right, Vector3Scale(mFwd3, 1.f / mFl));
+                    if (Vector3LengthSqr(cv) > 1e-6f) {
+                        mNrm = Vector3Normalize(cv);
+                        if (mNrm.y < 0.f) mNrm = Vector3Negate(mNrm);
+                    }
+                }
+                Vector3 pR = Vector3Add(sm.pos, Vector3Scale(sm.right, m.hw)); pR.y = m.yEdgeR;
+                Vector3 pC = {sm.pos.x, sm.pos.y + ROAD_Y_OFF, sm.pos.z};
+                Vector3 pL = Vector3Add(sm.pos, Vector3Scale(sm.left, m.hw));  pL.y = m.yEdgeL;
+
+                // Exposed side edge of the minor branch wedge (between trim and min(tHitR, tHitL))
+                std::vector<Vector3> expR, expL;
+                if (m.tHitL > m.tHitR + 0.25f) {
+                    int steps = std::max(1, int(std::ceil((m.trim - m.tHitR) / 2.5f)));
+                    for (int k = 0; k <= steps; ++k) {
+                        float f = float(k) / steps;
+                        float dd = m.trim + (m.tHitR - m.trim) * f;
+                        auto sk = m.curve.at(m.fromA, dd);
+                        Vector3 q = Vector3Add(sk.pos, Vector3Scale(sk.right, m.hw));
+                        q.y = pR.y + (m.hitR.y - pR.y) * f;
+                        if (k == 0) q = pR;
+                        if (k == steps) q = m.hitR;
+                        expR.push_back(q);
+                    }
+                    std::vector<VergePt> vR;
+                    for (int k = int(expR.size()) - 1; k >= 0; --k)
+                        vR.push_back({expR[k], m.road, -1, k == int(expR.size()) - 1, sm.kind == 2});
+                    emitExteriorVerge(vR, sm.right, sm.right, false, true, mNrm, mCol);
+                } else if (m.tHitR > m.tHitL + 0.25f) {
+                    int steps = std::max(1, int(std::ceil((m.trim - m.tHitL) / 2.5f)));
+                    for (int k = 0; k <= steps; ++k) {
+                        float f = float(k) / steps;
+                        float dd = m.trim + (m.tHitL - m.trim) * f;
+                        auto sk = m.curve.at(m.fromA, dd);
+                        Vector3 q = Vector3Add(sk.pos, Vector3Scale(sk.left, m.hw));
+                        q.y = pL.y + (m.hitL.y - pL.y) * f;
+                        if (k == 0) q = pL;
+                        if (k == steps) q = m.hitL;
+                        expL.push_back(q);
+                    }
+                    std::vector<VergePt> vL;
+                    for (size_t k = 0; k < expL.size(); ++k)
+                        vL.push_back({expL[k], m.road, -1, k + 1 == expL.size(), sm.kind == 2});
+                    emitExteriorVerge(vL, sm.left, sm.left, true, false, mNrm, mCol);
+                }
+
+                // Project connector vertices into branch m's road-space (u, v) so dirt/gravel/cobble tracks
+                // and brightness continue seamlessly right up to the hard cut against the hub edge!
+                const float mW = 2.f * m.hw;
+                const float vBase = m.fromA ? m.trim : (m.len - m.trim);
+                const float vSign = m.fromA ? 1.f : -1.f;
+                auto roadUV = [&](Vector3 p, bool onMouth, float forceU = -1.f) -> Vector2 {
+                    Vector3 rel = Vector3Subtract(p, sm.pos);
+                    float lat = rel.x * sm.right.x + rel.z * sm.right.z;
+                    float al = rel.x * sm.fwd.x + rel.z * sm.fwd.z;
+                    float u = forceU >= 0.f ? forceU : std::clamp(0.5f + lat / mW, 0.f, 1.f);
+                    if (onMouth) u = std::clamp(u, 0.06f, 0.94f);
+                    float v = std::max(0.f, vBase + vSign * al);
+                    return {u, v};
+                };
+
+                struct MinorPolyPt { Vector3 pos; Vector2 uv; };
+                std::vector<MinorPolyPt> poly;
+                auto pushP = [&](Vector3 p, Vector2 uv) {
+                    if (!poly.empty() && std::hypot(p.x - poly.back().pos.x, p.z - poly.back().pos.z) < 0.04f) return;
+                    poly.push_back({p, uv});
+                };
+                pushP(pR, roadUV(pR, false, 1.f));
+                for (size_t k = 1; k + 1 < expR.size(); ++k) pushP(expR[k], roadUV(expR[k], false, 1.f));
+                for (size_t k = 0; k < m.mouthPts.size(); ++k) pushP(m.mouthPts[k], roadUV(m.mouthPts[k], true));
+                for (int k = int(expL.size()) - 2; k >= 1; --k) pushP(expL[k], roadUV(expL[k], false, 0.f));
+                pushP(pL, roadUV(pL, false, 0.f));
+                pushP(pC, roadUV(pC, false, 0.5f));
+
+                if (poly.size() >= 3) {
+                    Vector3 cen{0, 0, 0};
+                    for (const auto& vp : poly) cen = Vector3Add(cen, vp.pos);
+                    cen = Vector3Scale(cen, 1.f / float(poly.size()));
+                    bool star = true;
+                    for (size_t k = 0; k < poly.size(); ++k) {
+                        const auto& a0 = poly[k].pos;
+                        const auto& a1 = poly[(k + 1) % poly.size()].pos;
+                        if (cross2D(cen.x, cen.z, a0.x, a0.z, a1.x, a1.z) < -0.05f) { star = false; break; }
+                    }
+                    std::vector<unsigned short> pIdx(poly.size());
+                    for (size_t k = 0; k < poly.size(); ++k)
+                        pIdx[k] = rb.add(poly[k].pos, mNrm, poly[k].uv, mCol);
+                    if (star) {
+                        unsigned short cIdx = rb.add(cen, mNrm, roadUV(cen, true), mCol);
+                        for (size_t k = 0; k < pIdx.size(); ++k)
+                            addTriUp(rb, cIdx, pIdx[k], pIdx[(k + 1) % pIdx.size()]);
+                    } else {
+                        triangulatePolyXZ(rb, pIdx);
+                    }
+                }
+            }
+
+            // 4. Flush dashed give-way bar ONLY on minor paved branches entering a paved 3+ way intersection
+            if (H >= 3 && J.hubSurf == wmap::SurfAsphalt) {
+                // Find the straightest highest-priority through-pair so the main through-road stays unbroken
+                int thruA = -1, thruB = -1;
+                float bestScore = -1e9f;
+                for (size_t a = 0; a < H; ++a)
+                    for (size_t b = a + 1; b < H; ++b) {
+                        if (J.hub[a].cls != J.bestCls || J.hub[b].cls != J.bestCls) continue;
+                        float dAng = std::fabs(J.hub[b].alpha - J.hub[a].alpha);
+                        if (dAng > PI_F) dAng = 2.f * PI_F - dAng;
+                        if (dAng > 2.35f && dAng > bestScore) { bestScore = dAng; thruA = int(a); thruB = int(b); }
+                    }
+                for (size_t a = 0; a < H; ++a) {
+                    if (int(a) == thruA || int(a) == thruB) continue;
+                    const auto& br = J.hub[a];
+                    if (br.surf != wmap::SurfAsphalt || br.trim + 1.0f >= br.len) continue;
+                    auto s0 = br.curve.at(br.fromA, br.trim + 0.25f);
+                    auto s1 = br.curve.at(br.fromA, br.trim + 0.65f);
+                    float bhw = br.hw - 0.35f;
+                    auto barPt = [&](const RoadCurve::Sample& s, float side, float yL, float yR) {
+                        Vector3 p = Vector3Add(s.pos, Vector3Scale(s.right, side * bhw));
+                        float yCenter = s.pos.y + ROAD_Y_OFF;
+                        float yEdge = side < 0.f ? yL : yR;
+                        p.y = yCenter + (yEdge - yCenter) * (bhw / br.hw) + 0.008f;
+                        return p;
+                    };
+                    float w0 = 1.f - smooth(0.f, 10.f, 0.25f), w1 = 1.f - smooth(0.f, 10.f, 0.65f);
+                    float yL0 = s0.pos.y + ROAD_Y_OFF + (br.yEdgeL - (s0.pos.y + ROAD_Y_OFF)) * w0;
+                    float yR0 = s0.pos.y + ROAD_Y_OFF + (br.yEdgeR - (s0.pos.y + ROAD_Y_OFF)) * w0;
+                    float yL1 = s1.pos.y + ROAD_Y_OFF + (br.yEdgeL - (s1.pos.y + ROAD_Y_OFF)) * w1;
+                    float yR1 = s1.pos.y + ROAD_Y_OFF + (br.yEdgeR - (s1.pos.y + ROAD_Y_OFF)) * w1;
+                    Color barCol = roadSurfCol(wmap::SurfAsphalt, br.cls, 0.f);
+                    unsigned short q0 = rb.add(barPt(s0, -1.f, yL0, yR0), {0, 1, 0}, {0.f, -200.f}, barCol);
+                    rb.add(barPt(s0,  1.f, yL0, yR0), {0, 1, 0}, {1.f, -200.f}, barCol);
+                    rb.add(barPt(s1,  1.f, yL1, yR1), {0, 1, 0}, {1.f, -200.f}, barCol);
+                    rb.add(barPt(s1, -1.f, yL1, yR1), {0, 1, 0}, {0.f, -200.f}, barCol);
+                    addTriUp(rb, q0, q0 + 1, q0 + 2);
+                    addTriUp(rb, q0, q0 + 2, q0 + 3);
                 }
             }
         }
@@ -574,10 +1692,15 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                 float forest = fbm(jx * 0.0035f, jz * 0.0035f, 4, 77);
                 float p = smooth(0.48f, 0.62f, forest) * 0.8f + 0.015f;
                 float conifer = -1.f;
+                float palm = 0, cypress = 0, acacia = 0, cactus = 0;
                 if (WM) {   // the biome decides how thick the woods are; the noise still clumps them
                     const terrain::Sample& q = SMat(jx, jz);
                     p = std::min(0.95f, q.trees * (0.3f + 1.1f * smooth(0.36f, 0.62f, forest)));
                     conifer = q.conifer;
+                    palm = q.palm; cypress = q.cypress; acacia = q.acacia; cactus = q.cactus;
+                    // cypress and palm avenues along the roads near warm towns
+                    float rdv = roadAt(jx, jz);
+                    if (rdv < hw + 14.f) { palm *= 1.6f; cypress *= 1.8f; }
                 }
                 float roll = hash2(i, k, 73);
                 const bool rock = false;   // (rocks have their own scatter below)
@@ -598,7 +1721,8 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                     continue;
                 }
                 float alt = WM ? smooth(snow - 1700.f, snow - 150.f, y) : smooth(C.minElevation() + 10.f, C.maxElevation() + 40.f, y);
-                int type = conifer >= 0 ? trees::pickTypeWorld(alt, conifer, hash2(i, k, 77), hash2(i, k, 78))
+                int type = conifer >= 0 ? (palm + cypress + acacia + cactus > 0.01f ? trees::pickTypeWarm(alt, conifer, palm, cypress, acacia, cactus, hash2(i, k, 77), hash2(i, k, 78))
+                                                                                     : trees::pickTypeWorld(alt, conifer, hash2(i, k, 77), hash2(i, k, 78)))
                                         : trees::pickType(alt, forest, hash2(i, k, 77), hash2(i, k, 78));
                 float sc = 0.72f + hash2(i, k, 79) * 0.5f;
                 float aspect = 0.92f + hash2(i, k, 80) * 0.16f;
@@ -653,6 +1777,16 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                         // smaller stones right beside the road verge, larger boulders further up the bank
                         if (rd < hw + 5.5f) sc = std::min(sc, 0.85f);
                         int set = VEG_ROCK0 + int(hash2(i, k, 176) * trees::ROCKS) % trees::ROCKS;
+                        if (WM) {   // the local geology picks the stone: red sandstone in the desert, pale limestone on
+                                    // the coast, cool granite up high, dark basalt on the volcanic massif's flanks
+                            const terrain::Sample& q = SMat(jx, jz);
+                            float r2 = hash2(i, k, 186);
+                            bool coast = WM->hasOcean && WM->coastDistance(jx, jz) < 250.f;
+                            if (q.arid > 0.45f) set = VEG_ROCK0 + (r2 < 0.5f ? 1 : 4);
+                            else if (coast) set = VEG_ROCK0 + 3;
+                            else if (q.geology > 0.7f) set = VEG_ROCK0 + (r2 < 0.5f ? 0 : 2);
+                            else if (WM->hasHero && y > WM->heroH * 0.45f) set = VEG_ROCK0 + 5;
+                        }
                         // tilt gently into the hillside slope so rockside stones sit naturally on banks
                         float tx = std::clamp(-sz * 0.14f, -0.35f, 0.35f), tz = std::clamp(sx * 0.14f, -0.35f, 0.35f);
                         Matrix R = MatrixMultiply(MatrixRotateY(rot), MatrixRotateXYZ({tx, 0.f, tz}));
@@ -702,7 +1836,7 @@ void Renderer::uploadChunk(ChunkData&& d) {
     if (!d.water.idx.empty()) c.water = d.water.build(true);
     if (c.roads.vaoId) UnloadMesh(c.roads);
     c.roads = Mesh{};
-    if (!d.roads.idx.empty()) c.roads = d.roads.build();
+    if (!d.roads.idx.empty()) c.roads = d.roads.build(true);
     c.center = d.center;
     c.radius = d.radius;
     c.hasVeg = d.hasVeg;
@@ -898,7 +2032,13 @@ void Renderer::updateRoad(double riderDist) {
         }
         return false;
     };
+    // Generated worlds render all roads & junctions uniformly through chunk road meshes (c.roads)
+    if (C.world()) {
+        for (auto& r : road_) if (r.mesh.vaoId) UnloadMesh(r.mesh);
+        road_.clear();
+    }
     for (int first : want) {
+        if (C.world()) break;
         bool have = false;
         for (auto& r : road_) if (r.first == first) have = true;
         if (have) continue;
@@ -912,14 +2052,19 @@ void Renderer::updateRoad(double riderDist) {
             const auto& p = P[i % N];
             const float phw = std::clamp(p.halfW, 1.8f, 4.5f);
             const float W = 2.f * phw;
-            const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
             Vector3 r = rightOf(p.heading);
             Vector3 f = Vector3Normalize({std::sin(p.heading), p.grade, std::cos(p.heading)});
             Vector3 c = toV(p.pos);
             c.y += 0.03f;
             float v = (i == N) ? C.length() : p.dist;
             Vector3 pts[6];
-            const bool deck = onBridge(c) || p.kind != 0;   // bridges and tunnels: level across
+            const bool brDeck = onBridge(c) || p.kind == 2;
+            const bool deck = brDeck || p.kind != 0;   // bridges and tunnels: level across
+            float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
+            if (brDeck) {
+                us[0] = -0.26f / W; us[1] = -0.24f / W;
+                us[4] = 1 + 0.24f / W; us[5] = 1 + 0.26f / W;
+            }
             for (int k = 0; k < 6; ++k) {
                 float off = (us[k] - 0.5f) * W;  // metres from the centre line (negative = left)
                 Vector3 q = Vector3Add(c, Vector3Scale(r, off));
@@ -941,7 +2086,8 @@ void Renderer::updateRoad(double riderDist) {
             Color scol{cr, cg, cb, ca};
             for (int k = 0; k < 6; ++k) {
                 Vector3 acrossV = Vector3Subtract(pts[std::min(5, k + 1)], pts[std::max(0, k - 1)]);
-                Vector3 nn = Vector3Normalize(Vector3CrossProduct(acrossV, f));
+                Vector3 cv = Vector3CrossProduct(acrossV, f);
+                Vector3 nn = Vector3LengthSqr(cv) > 1e-8f ? Vector3Normalize(cv) : Vector3{0.f, 1.f, 0.f};
                 if (nn.y < 0) nn = Vector3Negate(nn);
                 b.add(pts[k], nn, {us[k], v}, scol);
             }
@@ -1449,6 +2595,11 @@ void Renderer::drawWorld(bool sp, int cascade, const Vector3& focus, float radiu
         setF(sh, "windAmount", rocks ? 0.f : bushes ? wind_ * 0.5f : wind_);
         setF(sh, "treeHeight", rocks ? 1.f : built->height);
         if (!sp) setI(sh, "kind", rocks ? 3 : 0);
+        if (!sp && rocks) {   // each rock variant is a geology: granite, red sandstone, grey granite, pale limestone, ochre beds, basalt
+            static const Vector3 TINT[6] = {{0.92f, 0.94f, 0.98f}, {1.22f, 0.86f, 0.68f}, {0.86f, 0.88f, 0.92f}, {1.14f, 1.10f, 1.00f}, {1.15f, 0.98f, 0.74f}, {0.56f, 0.56f, 0.6f}};
+            Vector3 t = (course_ && course_->world()) ? TINT[(set - VEG_ROCK0) % 6] : Vector3{1, 1, 1};
+            SetShaderValue(sh, GetShaderLocation(sh, "rockTint"), &t, SHADER_UNIFORM_VEC3);
+        }
         if (rocks) {
             if (!visHi_.empty()) DrawMeshInstanced(rocks_[set - VEG_ROCK0], m, visHi_.data(), int(visHi_.size()));
             if (!sp && std::getenv("CORERAY_COUNT")) { static int fr2 = 0; if (++fr2 % 80 == 0) std::fprintf(stderr, "[count] rocks set %d: %zu\n", set, visHi_.size()); }

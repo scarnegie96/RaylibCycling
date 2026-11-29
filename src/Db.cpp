@@ -29,6 +29,10 @@ CREATE INDEX IF NOT EXISTS rides_started ON rides(started_at);
 CREATE INDEX IF NOT EXISTS rides_route ON rides(route_id, laps, completed);
 CREATE INDEX IF NOT EXISTS rides_event ON rides(event_id);
 CREATE TABLE IF NOT EXISTS ftp_history (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, ftp REAL NOT NULL, source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS world_segment_efforts (world_key TEXT NOT NULL, segment_id INTEGER NOT NULL, ride_id TEXT, at TEXT NOT NULL, time_s REAL NOT NULL, avg_w REAL);
+CREATE INDEX IF NOT EXISTS world_segment_best ON world_segment_efforts(world_key, segment_id, time_s);
+CREATE TABLE IF NOT EXISTS world_route_done (world_key TEXT NOT NULL, route_id INTEGER NOT NULL, ride_id TEXT, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS world_route_done_k ON world_route_done(world_key, route_id);
 )";
 
 namespace {
@@ -268,4 +272,38 @@ void Db::seedIfEmpty(double ftp) {
         for (auto& r : seedRoutes()) saveRoute(r);
     if (count(db_, "SELECT COUNT(*) FROM ftp_history") == 0) addFtp({Date::today().str(), ftp, "Initial"});
     setMeta("seeded", "1");
+}
+
+// ---- the cycling layer of generated worlds: segment efforts (PRs) and finished routes
+void Db::addSegmentEffort(const std::string& worldKey, uint32_t segmentId, const std::string& rideId, const std::string& at, double timeS, double avgW) {
+    if (!db_) return;
+    Stmt(db_, "INSERT INTO world_segment_efforts (world_key, segment_id, ride_id, at, time_s, avg_w) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .text(1, worldKey).integer(2, (long long)segmentId).text(3, rideId).text(4, at).num(5, timeS).num(6, avgW).run();
+}
+
+std::optional<double> Db::bestSegmentTime(const std::string& worldKey, uint32_t segmentId) {
+    if (!db_) return std::nullopt;
+    Stmt st(db_, "SELECT MIN(time_s) FROM world_segment_efforts WHERE world_key = ?1 AND segment_id = ?2");
+    st.text(1, worldKey).integer(2, (long long)segmentId);
+    if (!st.step() || st.col(0).empty()) return std::nullopt;
+    return st.colNum(0);
+}
+
+int Db::segmentEffortCount(const std::string& worldKey, uint32_t segmentId) {
+    if (!db_) return 0;
+    Stmt st(db_, "SELECT COUNT(*) FROM world_segment_efforts WHERE world_key = ?1 AND segment_id = ?2");
+    st.text(1, worldKey).integer(2, (long long)segmentId);
+    return st.step() ? int(st.colNum(0)) : 0;
+}
+
+void Db::addRouteDone(const std::string& worldKey, uint32_t routeId, const std::string& rideId, const std::string& at) {
+    if (!db_) return;
+    Stmt(db_, "INSERT INTO world_route_done (world_key, route_id, ride_id, at) VALUES (?1, ?2, ?3, ?4)").text(1, worldKey).integer(2, (long long)routeId).text(3, rideId).text(4, at).run();
+}
+
+bool Db::routeDone(const std::string& worldKey, uint32_t routeId) {
+    if (!db_) return false;
+    Stmt st(db_, "SELECT COUNT(*) FROM world_route_done WHERE world_key = ?1 AND route_id = ?2");
+    st.text(1, worldKey).integer(2, (long long)routeId);
+    return st.step() && st.colNum(0) > 0;
 }

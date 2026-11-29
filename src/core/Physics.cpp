@@ -68,4 +68,10 @@ double gearSimGrade(double grade, double k, double v, const Params& p) {
     return k * (grade + p.crr) - p.crr + cw * v * v * (k * k * k - 1.0) / mg;
 }
 
+double surfaceCrr(int surface, double baseCrr) {
+    static const double C[4] = {0.0040, 0.0062, 0.0078, 0.0092};   // asphalt, cobbles, gravel, dirt
+    int i = surface < 0 ? 0 : (surface > 3 ? 3 : surface);
+    return baseCrr + (C[i] - C[0]);
+}
+
 }  // namespace phys
