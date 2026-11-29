@@ -405,12 +405,8 @@ int App::run(int argc, char** argv) {
         prof::setEnabled(profiling);
         if (profiling) prof::beginFrame();
         if (draw3d && course_) renderer_.render(scene(), dt);
-        // appearance: the theme (the HUD glass can follow the sun) and the UI zoom for this screen
-        {
-            bool hudDark = prefs_.hudStyle == 2 || (prefs_.hudStyle == 0 && ui::themeIsDark(prefs_.theme)) ||
-                           (prefs_.hudStyle == 3 && sky_.sunElevation < -1.f);
-            ui::applyTheme(prefs_.theme, prefs_.accent, hudDark);
-        }
+        // appearance: the ride HUD's glass (it can follow the sun) and the UI zoom for this screen
+        ui::applyHud(prefs_.hudStyle == 2 || (prefs_.hudStyle == 3 && sky_.sunElevation < -1.f));
         const bool hudScreen = screen_ == Screen::Ride || screen_ == Screen::Explore;
         ui::pushScale(hudScreen ? ui::autoScale(1000, 640, prefs_.hudSize / 100.f) : ui::autoScale(1180, 740, prefs_.uiSize / 100.f));
         if (screen_ == Screen::Home) drawShell();

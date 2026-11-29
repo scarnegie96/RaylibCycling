@@ -93,7 +93,8 @@ private:
     // ---- history (HistoryUi.cpp)
     void drawActivitiesPage(Rectangle r);
     void drawStatsPage(Rectangle r);
-    void drawRideDetail(Rectangle r, RideRecord& rec, bool fresh);
+    // titleIndent: room left of the title (the Activities page puts "< All rides" there)
+    void drawRideDetail(Rectangle r, RideRecord& rec, bool fresh, float titleIndent = 0);
 
     // ---- settings (SettingsUi.cpp)
     void drawDevicesPage(Rectangle r);

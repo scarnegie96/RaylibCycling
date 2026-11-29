@@ -448,48 +448,10 @@ void App::drawProfilePage(Rectangle r) {
         y += 20;
         text(store::dir() + "  (profile, workouts)", x, y, F::Small, FAINT, 13);
     } else if (profileTab_ == 3) {
-        // ---- appearance: theme, accent, sizes, the ride HUD's glass
-        Rectangle A{body.x, body.y, colW, body.height};
-        panel(A, ui::PANEL);
-        float x = A.x + 20, y = A.y + 16, w = A.width - 40;
-        text("Theme", x, y, F::Title, TEXT);
-        y += 52;
-        // four theme cards, each a miniature of the app in that theme
-        const float cw = (w - 12) / 2, ch = 104;
-        static const Color previewBg[4] = {{243, 245, 248, 255}, {19, 21, 26, 255}, {7, 9, 15, 255}, {244, 239, 230, 255}};
-        static const Color previewCard[4] = {{255, 255, 255, 255}, {29, 32, 39, 255}, {15, 19, 30, 255}, {255, 252, 246, 255}};
-        static const Color previewText[4] = {{17, 24, 39, 255}, {236, 239, 244, 255}, {228, 235, 250, 255}, {40, 32, 24, 255}};
-        for (int i = 0; i < 4; ++i) {
-            Rectangle c{x + (i % 2) * (cw + 12), y + (i / 2) * (ch + 12), cw, ch};
-            bool sel = prefs_.theme == i, h = hovered(c);
-            DrawRectangleRounded(c, 0.14f, 8, previewBg[i]);
-            Rectangle card{c.x + 12, c.y + 12, c.width - 24, 44};
-            DrawRectangleRounded(card, 0.25f, 8, previewCard[i]);
-            DrawRectangleRounded({card.x + 10, card.y + 10, card.width * 0.45f, 8}, 1, 4, previewText[i]);
-            DrawRectangleRounded({card.x + 10, card.y + 26, card.width * 0.3f, 7}, 1, 4, withAlpha(previewText[i], 90));
-            DrawRectangleRounded({card.x + card.width - 46, card.y + 13, 36, 18}, 1, 6, ACCENTS[std::clamp(prefs_.accent, 0, 5)]);
-            text(THEME_NAMES[i], c.x + 12, c.y + ch - 30, F::Small, previewText[i], 14);
-            DrawRectangleRoundedLinesEx(c, 0.14f, 8, sel ? 2.5f : 1.f, sel ? ACCENT : h ? ink(60) : LINE);
-            if (h) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
-            if (h && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !sel) { prefs_.theme = i; changed = true; }
-        }
-        y += 2 * (ch + 12) + 18;
-        text("Accent colour", x, y, F::Small, DIM);
-        y += 24;
-        for (int i = 0; i < 6; ++i) {
-            Vector2 c{x + 20 + i * 52.f, y + 20};
-            bool sel = prefs_.accent == i, h = CheckCollisionPointCircle(ui::mouseLogical(), c, 20) && mouseFree();
-            if (sel) DrawRing(c, 18, 21, 0, 360, 36, TEXT);
-            DrawCircleV(c, sel || h ? 15.f : 14.f, ACCENTS[i]);
-            if (h) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
-            if (h && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !sel) { prefs_.accent = i; changed = true; }
-        }
-        y += 48;
-        text(ACCENT_NAMES[std::clamp(prefs_.accent, 0, 5)], x, y, F::Small, FAINT, 13);
-
-        Rectangle B{A.x + colW + 20, body.y, colW, body.height};
+        // ---- appearance: sizes, the ride HUD's glass (the menus keep the one white / green / black look)
+        Rectangle B{body.x, body.y, colW, body.height};
         panel(B, ui::PANEL);
-        x = B.x + 20; y = B.y + 16; w = B.width - 40;
+        float x = B.x + 20, y = B.y + 16, w = B.width - 40;
         text("Size", x, y, F::Title, TEXT);
         y += 52;
         textWrapped("Everything grows with the window: 100% is sized for a 1440 x 900 screen and bigger screens get bigger text on their own. These sizes go on top.",
@@ -528,12 +490,11 @@ void App::drawProfilePage(Rectangle r) {
         y += 52;
         text("Glass", x, y, F::Small, DIM);
         y += 20;
-        int hs = segmented({x, y, w, 34}, {"Match theme", "Light", "Dark", "Day / night"}, prefs_.hudStyle);
-        if (hs >= 0 && hs != prefs_.hudStyle) { prefs_.hudStyle = hs; changed = true; }
+        int hs = segmented({x, y, w, 34}, {"Light", "Dark", "Day / night"}, std::max(1, prefs_.hudStyle) - 1);
+        if (hs >= 0 && hs + 1 != std::max(1, prefs_.hudStyle)) { prefs_.hudStyle = hs + 1; changed = true; }
         y += 44;
         textWrapped(prefs_.hudStyle == 3 ? "Light glass by day, dark glass once the sun is down in the ride."
-                                          : prefs_.hudStyle == 0 ? "Light glass with the Light and Sand themes, dark glass with Dark and Midnight."
-                                                                  : "The ride cards always use this glass.",
+                                          : "The ride cards always use this glass.",
                     {x, y, w, 40}, F::Small, FAINT, 13);
         y += 44;
         // a preview: a HUD card over a bit of sky and road
@@ -543,7 +504,7 @@ void App::drawProfilePage(Rectangle r) {
         DrawTriangle({pv.x + pv.width * 0.45f, pv.y + pv.height * 0.6f}, {pv.x + pv.width * 0.2f, pv.y + pv.height}, {pv.x + pv.width * 0.8f, pv.y + pv.height}, Color{52, 54, 60, 255});
         DrawTriangle({pv.x + pv.width * 0.45f, pv.y + pv.height * 0.6f}, {pv.x + pv.width * 0.8f, pv.y + pv.height}, {pv.x + pv.width * 0.55f, pv.y + pv.height * 0.6f}, Color{52, 54, 60, 255});
         {
-            bool dark = prefs_.hudStyle == 2 || (prefs_.hudStyle == 0 && themeIsDark(prefs_.theme));
+            bool dark = prefs_.hudStyle == 2;
             Color glassC = dark ? Color{20, 24, 32, 178} : Color{255, 255, 255, 190};
             Color inkC = dark ? Color{238, 241, 247, 255} : Color{31, 36, 48, 255};
             Color mutedC = dark ? Color{160, 168, 183, 255} : Color{91, 100, 117, 255};
@@ -560,7 +521,7 @@ void App::drawProfilePage(Rectangle r) {
         }
         DrawRectangleRoundedLinesEx(pv, 0.06f, 8, 1, LINE);
         y += pv.height + 18;
-        textWrapped("The 3D world keeps its own colours; themes change the menus, cards and HUD.", {x, y, w, 40}, F::Small, FAINT, 13);
+        textWrapped("The 3D world keeps its own colours; the glass only changes the ride cards.", {x, y, w, 40}, F::Small, FAINT, 13);
     } else if (profileTab_ == 2) {
         // ---- world
         Rectangle A{body.x, body.y, colW, body.height};

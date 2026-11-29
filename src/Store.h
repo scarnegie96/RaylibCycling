@@ -50,9 +50,9 @@ struct Prefs {
     std::string place = "Greenwich, England";
     bool wildlife = true, lanterns = true, sound = true;
     // appearance
-    int theme = 0;        // ui::Theme: 0 light, 1 dark, 2 midnight, 3 sand
-    int accent = 0;       // ui::ACCENTS index
-    int hudStyle = 0;     // ui::HudStyle: 0 match theme, 1 light glass, 2 dark glass, 3 day / night
+    int theme = 0;        // unused: themes were removed (kept so old prefs files still load)
+    int accent = 0;       // unused: the accent is always green (kept so old prefs files still load)
+    int hudStyle = 0;     // ui::HudStyle: 0 / 1 light glass, 2 dark glass, 3 day / night
     int uiSize = 110;     // % on top of the screen-size auto scale (menus)
     int hudSize = 130;    // % for the ride HUD
     bool showFps = false, showPerf = false;   // in-ride FPS counter (F) and frame-time panel (P)

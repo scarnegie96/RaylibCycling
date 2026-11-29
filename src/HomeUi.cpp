@@ -74,8 +74,8 @@ void App::drawSidebar(Rectangle r) {
         }
         y += 46;
     }
-    // world + device status
-    float by = r.height - 196;
+    // device status (weather / time stay on their keys and the ride HUD)
+    float by = r.height - 84;
     DrawLineEx({16, by - 12}, {r.width - 16, by - 12}, 1, LINE);
     auto chipLine = [&](const std::string& label, Color dot, float yy) {
         DrawCircle(28, int(yy + 9), 5, dot);
@@ -84,23 +84,7 @@ void App::drawSidebar(Rectangle r) {
     Link t = ble_.trainer(), h = ble_.hrm();
     chipLine(simActive() ? "Simulator" : t.state == LinkState::Connected ? t.name : "No trainer", simActive() ? SKY : t.state == LinkState::Connected ? GOOD : FAINT, by);
     chipLine(h.state == LinkState::Connected ? h.name : "No heart rate", h.state == LinkState::Connected ? GOOD : FAINT, by + 24);
-    // weather / time chip: click to cycle
-    Rectangle wr{12, by + 54, r.width - 24, 58};
-    bool wh = hovered(wr);
-    DrawRectangleRounded(wr, 0.25f, 8, wh ? ui::ink(16) : ui::ink(8));
-    std::string wl = prefs_.weatherMode == 1 ? (live_ ? std::string(weather::kindLabel(live_->kind)) + fmt("  %.0f\xC2\xB0", live_->temperatureC) : "Live weather...")
-                                               : weather::kindLabel(wx_.currentKind(wxElapsed_));
-    text(wl, wr.x + 12, wr.y + 8, F::Body, TEXT, 16);
-    const char* tm = prefs_.todMode == 0 ? "Real time" : prefs_.todMode == 2 ? "Day/night cycle" : "Fixed time";
-    char b[80];
-    double hh = prefs_.todMode == 0 ? 0 : std::fmod(prefs_.todHour + cycleHours_, 24.0);
-    if (prefs_.todMode == 0) { std::time_t now = std::time(nullptr); std::tm lt{}; localtime_r(&now, &lt); hh = lt.tm_hour + lt.tm_min / 60.0; }
-    std::snprintf(b, sizeof b, "%s  %02d:%02d  \xC2\xB7  %s", tm, int(hh), int(std::fmod(hh, 1.0) * 60), prefs_.weatherMode == 0 ? "changing" : prefs_.weatherMode == 1 ? "live" : "fixed");
-    text(b, wr.x + 12, wr.y + 32, F::Small, FAINT, 12);
-    if (wh && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) cycleWeather();
-    if (wh && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) cycleTime();
-    text("W weather  T time  M sound", 18, by + 122, F::Small, ui::ink(63), 12);
-    text(sfx::muted() ? "Sound off" : "", 18, by + 140, F::Small, WARN, 12);
+    if (sfx::muted()) text("Sound off", 18, by + 50, F::Small, WARN, 12);
 }
 
 // ------------------------------------------------------------------ home dashboard
