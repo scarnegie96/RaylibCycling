@@ -947,13 +947,13 @@ void Field::lakeCellsIn(float x0, float z0, float x1, float z1, std::vector<Lake
             float cx = W->x0 + i * W->cell, cz = W->z0 + k * W->cell;
             if (cx < x0 || cx >= x1 || cz < z0 || cz >= z1) continue;   // each cell belongs to one chunk
             float lvl = -1e9f;
-            for (int dk = -1; dk <= 1; ++dk)
-                for (int di = -1; di <= 1; ++di) {
+            for (int dk = -2; dk <= 2; ++dk)
+                for (int di = -2; di <= 2; ++di) {
                     int a = std::clamp(i + di, 0, n - 1), b = std::clamp(k + dk, 0, n - 1);
                     int l = W->lakeId[size_t(b) * n + a];
                     if (l >= 0 && !W->lakes[l].playa) lvl = std::max(lvl, W->lakes[l].level);
                 }
-            if (lvl > -1e8f && W->grid(i, k) < lvl + 3.f) out.push_back({cx, cz, W->cell, lvl});
+            if (lvl > -1e8f && W->grid(i, k) < lvl + 8.f) out.push_back({cx, cz, W->cell, lvl});
         }
 }
 
@@ -983,11 +983,12 @@ void Field::waterIn(float x0, float z0, float x1, float z1, std::vector<Waterway
             Waterway w;
             for (int j = a; j <= b; ++j) {
                 const auto& p = R.pts[j];
-                const auto& q = R.pts[std::min(j + 1, int(R.pts.size()) - 1)];
-                const auto& o = R.pts[std::max(j - 1, 0)];
+                // Smooth flow tangent & slope over a wider 5-point window so velocity rotates gently around bends
+                const auto& q = R.pts[std::min(j + 2, int(R.pts.size()) - 1)];
+                const auto& o = R.pts[std::max(j - 2, 0)];
                 float tx = q.x - o.x, tz = q.z - o.z, tl = std::max(1e-3f, std::hypot(tx, tz));
                 float slope = std::max(0.f, o.level - q.level) / tl;
-                float speed = std::clamp(std::sqrt(slope) * 9.f, 0.25f, 2.6f);
+                float speed = std::clamp(0.45f + std::sqrt(slope) * 11.5f + 0.35f * std::pow(std::max(0.01f, p.q), 0.25f), 0.45f, 4.2f);
                 w.v.push_back({p.x, p.z, p.level, p.half, tx / tl * speed, tz / tl * speed});
             }
             if (w.v.size() >= 2) ways.push_back(std::move(w));

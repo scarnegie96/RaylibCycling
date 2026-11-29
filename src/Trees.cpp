@@ -264,17 +264,18 @@ Built grown(const eztree::Options& base, uint32_t seed, float targetH, int tile,
 }
 
 // ---------------------------------------------------------------- rocks
-// Chunky, faceted boulders: a subdivided icosahedron pushed about by a few broad lumps, cut by
-// a couple of planes (flat faces), the bottom flattened into the ground. Flat-shaded: every
-// facet has its own normal, which is what gives stylised rocks their look.
+// High-detail procedural boulders & rockside stones: 2x-subdivided icosahedron (320 tris)
+// sculpted with multi-scale 3D angular fracture planes, ridged crags and optional bedding
+// ledges, crease-weighted normals (crisp fracture edges, smooth weathered faces), and baked
+// vertex edge-wear (r), ground/cavity AO (g) and geology/strata mask (b).
 Mesh makeRock(int variant) {
-    Rng rng(9001 + variant * 77);
+    Rng rng(9001 + variant * 137);
     std::vector<Vector3> V = {{-1, 1.618f, 0}, {1, 1.618f, 0}, {-1, -1.618f, 0}, {1, -1.618f, 0}, {0, -1, 1.618f}, {0, 1, 1.618f},
                               {0, -1, -1.618f}, {0, 1, -1.618f}, {1.618f, 0, -1}, {1.618f, 0, 1}, {-1.618f, 0, -1}, {-1.618f, 0, 1}};
     std::vector<int> F = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
                           3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
     for (auto& v : V) v = Vector3Normalize(v);
-    for (int s = 0; s < 1; ++s) {   // subdivide once: big, readable facets
+    for (int s = 0; s < 2; ++s) {   // subdivide twice: 320 tris for crisp silhouettes and crevices
         std::vector<int> nf;
         std::vector<std::pair<long long, int>> cache;
         auto mid = [&](int a, int b) {
@@ -290,33 +291,107 @@ Mesh makeRock(int variant) {
         }
         F = nf;
     }
-    // lumps
-    Vector3 lump[5]; float amp[5];
-    for (int i = 0; i < 5; ++i) { lump[i] = rng.unit(); amp[i] = rng.r(-0.22f, 0.3f); }
-    // cut planes
-    Vector3 cutN[3]; float cutD[3];
-    for (int i = 0; i < 3; ++i) { cutN[i] = rng.unit(); cutN[i].y = std::fabs(cutN[i].y) * 0.6f + (i == 0 ? 0.5f : 0.f); cutN[i] = Vector3Normalize(cutN[i]); cutD[i] = rng.r(0.72f, 0.9f); }
-    float sx = rng.r(0.95f, 1.3f), sz = rng.r(0.85f, 1.15f), sy = rng.r(0.7f, 0.95f);
-    for (auto& v : V) {
+    // 6 distinct rock archetypes:
+    // 0: chunky angular granite boulder, 1: bedded flat slab, 2: craggy vertical outcrop,
+    // 3: low river-worn roadside stone, 4: fractured scree block, 5: broad mossy boulder
+    const bool bedded = (variant == 1 || variant == 4);
+    const bool worn = (variant == 3);
+    float sx = rng.r(0.95f, 1.35f), sz = rng.r(0.85f, 1.25f), sy = rng.r(0.65f, 0.95f);
+    if (variant == 1) { sx = 1.45f; sz = 1.15f; sy = 0.52f; }
+    if (variant == 2) { sx = 1.05f; sz = 0.90f; sy = 1.25f; }
+    if (variant == 3) { sx = 1.28f; sz = 1.08f; sy = 0.58f; }
+
+    // Broad lobes + sharp angular ridges
+    Vector3 lump[7]; float amp[7];
+    for (int i = 0; i < 7; ++i) { lump[i] = rng.unit(); amp[i] = rng.r(-0.20f, 0.28f); }
+    // Cleavage cut planes (more planes on fractured/bedded stones, fewer on river-worn stones)
+    const int nCuts = worn ? 3 : 6;
+    Vector3 cutN[6]; float cutD[6];
+    for (int i = 0; i < nCuts; ++i) {
+        cutN[i] = rng.unit();
+        if (i == 0) cutN[i].y = std::fabs(cutN[i].y) * 0.5f + 0.55f;
+        cutN[i] = Vector3Normalize(cutN[i]);
+        cutD[i] = rng.r(0.68f, 0.90f);
+    }
+    // Simple deterministic 3D ridged noise from random plane waves
+    Vector3 waveD[6]; float waveP[6];
+    for (int i = 0; i < 6; ++i) { waveD[i] = Vector3Scale(rng.unit(), rng.r(2.4f, 5.2f)); waveP[i] = rng.r(0.f, 6.283f); }
+
+    std::vector<float> vRadii(V.size(), 1.f);
+    for (size_t vi = 0; vi < V.size(); ++vi) {
+        Vector3 v = V[vi];
         float r = 1.f;
-        for (int i = 0; i < 5; ++i) r += amp[i] * std::pow(std::max(0.f, Vector3DotProduct(v, lump[i])), 3.f);
+        for (int i = 0; i < 7; ++i) r += amp[i] * std::pow(std::max(0.f, Vector3DotProduct(v, lump[i])), 2.6f);
+        // Ridged fracture micro-relief
+        float rid = 0.f;
+        for (int i = 0; i < 6; ++i) {
+            float w = std::sin(Vector3DotProduct(v, waveD[i]) + waveP[i]);
+            rid += (1.f - std::fabs(w)) * (i < 3 ? 0.045f : 0.022f);
+        }
+        r += (rid - 0.10f) * (worn ? 0.35f : 1.0f);
+        // Optional horizontal bedding shelves
+        if (bedded) r += 0.055f * std::sin(v.y * 11.f + v.x * 2.f);
         Vector3 p = Vector3Scale(v, r);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < nCuts; ++i) {
             float d = Vector3DotProduct(p, cutN[i]);
-            if (d > cutD[i]) p = Vector3Subtract(p, Vector3Scale(cutN[i], d - cutD[i]));
+            if (d > cutD[i]) {
+                float excess = d - cutD[i];
+                // soft bevel near cleavage edge instead of razor-flat pinch
+                p = Vector3Subtract(p, Vector3Scale(cutN[i], excess * (worn ? 0.65f : 0.92f)));
+            }
         }
         p = {p.x * sx, p.y * sy, p.z * sz};
-        if (p.y < -0.15f) p.y = -0.15f + (p.y + 0.15f) * 0.25f;   // sits flat in the ground
-        v = p;
+        if (p.y < -0.18f) p.y = -0.18f + (p.y + 0.18f) * 0.20f;   // firmly bedded into the ground
+        vRadii[vi] = Vector3Length(p);
+        V[vi] = p;
     }
+
+    // Face normals & per-vertex adjacency for crease-weighted normals + edge-wear detection
+    const size_t nTri = F.size() / 3;
+    std::vector<Vector3> fNorm(nTri);
+    std::vector<std::vector<size_t>> vTris(V.size());
+    for (size_t t = 0; t < nTri; ++t) {
+        int i0 = F[t * 3], i1 = F[t * 3 + 1], i2 = F[t * 3 + 2];
+        Vector3 a = V[i0], b1 = V[i1], c2 = V[i2];
+        Vector3 n = Vector3CrossProduct(Vector3Subtract(b1, a), Vector3Subtract(c2, a));
+        if (Vector3DotProduct(n, Vector3Add(Vector3Add(a, b1), c2)) < 0) {
+            std::swap(F[t * 3 + 1], F[t * 3 + 2]);
+            n = Vector3Negate(n);
+        }
+        fNorm[t] = Vector3Normalize(n);
+        vTris[F[t * 3]].push_back(t);
+        vTris[F[t * 3 + 1]].push_back(t);
+        vTris[F[t * 3 + 2]].push_back(t);
+    }
+
+    // Mean local radius per vertex (for cavity AO vs exposed ridge wear)
+    float rMean = 0.f;
+    for (float rv : vRadii) rMean += rv;
+    rMean /= std::max<size_t>(1, vRadii.size());
+
+    const float creaseCos = std::cos((worn ? 55.f : 38.f) * 3.14159265f / 180.f);
+    const unsigned char geoMask = (unsigned char)(bedded ? 220 : (worn ? 120 : 30));   // 0=granite .. 255=bedded rock
     MeshBuilder b;
-    for (size_t i = 0; i < F.size(); i += 3) {
-        Vector3 a = V[F[i]], c1 = V[F[i + 1]], c2 = V[F[i + 2]];
-        Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(c1, a), Vector3Subtract(c2, a)));
-        if (Vector3DotProduct(n, Vector3Add(Vector3Add(a, c1), c2)) < 0) { std::swap(c1, c2); n = Vector3Negate(n); }
-        for (Vector3 p : {a, c1, c2}) {
-            unsigned char ao = (unsigned char)std::clamp(150.f + 120.f * (p.y + 0.15f), 0.f, 255.f);   // darker where it meets the ground
-            b.add(p, n, {p.x + p.z, p.y}, Color{255, ao, 0, 255});
+    for (size_t t = 0; t < nTri; ++t) {
+        Vector3 fn = fNorm[t];
+        for (int c = 0; c < 3; ++c) {
+            int vi = F[t * 3 + c];
+            Vector3 p = V[vi];
+            // Average normals of adjacent faces within the crease angle, track sharpness for edge wear
+            Vector3 sn{0, 0, 0};
+            float minDot = 1.f;
+            for (size_t ot : vTris[vi]) {
+                float d = Vector3DotProduct(fn, fNorm[ot]);
+                minDot = std::min(minDot, d);
+                if (d >= creaseCos) sn = Vector3Add(sn, fNorm[ot]);
+            }
+            sn = Vector3Length(sn) > 1e-4f ? Vector3Normalize(sn) : fn;
+            float edgeWear = std::clamp((1.f - minDot) * 1.4f, 0.f, 1.f) * std::clamp((p.y + 0.1f) * 1.5f, 0.f, 1.f);
+            float cav = std::clamp(0.55f + (vRadii[vi] - rMean) * 1.6f, 0.25f, 1.f);
+            float groundAO = std::clamp(0.45f + 0.85f * (p.y + 0.18f), 0.25f, 1.f);
+            unsigned char rCol = (unsigned char)std::clamp(edgeWear * 255.f, 0.f, 255.f);
+            unsigned char gCol = (unsigned char)std::clamp(groundAO * cav * 255.f, 0.f, 255.f);
+            b.add(p, sn, {p.x + p.z, p.y}, Color{rCol, gCol, geoMask, 255});
         }
         unsigned short k = (unsigned short)(b.v.size() / 3 - 3);
         b.tri(k, k + 1, k + 2);

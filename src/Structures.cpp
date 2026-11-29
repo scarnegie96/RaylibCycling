@@ -104,115 +104,293 @@ Mesh tunnelMesh(const std::vector<wmap::RoadPt>& P, int i0, int i1) {
     return b.build();
 }
 
-// ---- a bridge: deck slab, parapets, stone arches springing from piers and abutments
-Mesh bridgeMesh(const wmap::Map& M, const wmap::Bridge& br) {
+// ---- rectangular structural steel beam between p0 and p1 with fixed physical cross-section
+void addBeam(MeshBuilder& b, Vector3 p0, Vector3 p1, float halfW, float halfH, Vector3 upHint = {0, 1, 0}) {
+    Vector3 d = Vector3Subtract(p1, p0);
+    float len = Vector3Length(d);
+    if (len < 0.05f || b.v.size() / 3 > 60000) return;
+    Vector3 fwd = Vector3Scale(d, 1.f / len);
+    Vector3 side = Vector3CrossProduct(fwd, upHint);
+    if (Vector3Length(side) < 1e-3f) side = Vector3CrossProduct(fwd, {1, 0, 0});
+    side = Vector3Normalize(side);
+    Vector3 up = Vector3Normalize(Vector3CrossProduct(side, fwd));
+    Vector3 sOff = Vector3Scale(side, halfW);
+    Vector3 uOff = Vector3Scale(up, halfH);
+    Vector3 c[8] = {
+        Vector3Add(Vector3Subtract(p0, sOff), Vector3Negate(uOff)), // 0: start -s -u
+        Vector3Add(Vector3Add(p0, sOff), Vector3Negate(uOff)),      // 1: start +s -u
+        Vector3Add(Vector3Add(p0, sOff), uOff),                     // 2: start +s +u
+        Vector3Add(Vector3Subtract(p0, sOff), uOff),                // 3: start -s +u
+        Vector3Add(Vector3Subtract(p1, sOff), Vector3Negate(uOff)), // 4: end -s -u
+        Vector3Add(Vector3Add(p1, sOff), Vector3Negate(uOff)),      // 5: end +s -u
+        Vector3Add(Vector3Add(p1, sOff), uOff),                     // 6: end +s +u
+        Vector3Add(Vector3Subtract(p1, sOff), uOff),                // 7: end -s +u
+    };
+    float vLen = len * 0.5f;
+    auto face = [&](int i0, int i1, int i2, int i3, Vector3 nrm) {
+        unsigned short base = (unsigned short)(b.v.size() / 3);
+        b.add(c[i0], nrm, {0, 0});
+        b.add(c[i1], nrm, {1, 0});
+        b.add(c[i2], nrm, {1, vLen});
+        b.add(c[i3], nrm, {0, vLen});
+        triFacing(b, base, base + 1, base + 2, nrm);
+        triFacing(b, base, base + 2, base + 3, nrm);
+    };
+    face(3, 2, 6, 7, up);
+    face(0, 1, 5, 4, Vector3Negate(up));
+    face(1, 2, 6, 5, side);
+    face(0, 3, 7, 4, Vector3Negate(side));
+}
+
+// Helper: sample centerline & right vector along bridge at arc-length sk
+struct BridgeSample { Vector3 c, r, f; float gnd; };
+BridgeSample sampleBridge(const std::vector<float>& s, const std::vector<Vector3>& c, const std::vector<Vector3>& r,
+                          const std::vector<float>& ground, float sk) {
+    int n = int(s.size());
+    int j = 0;
+    while (j + 1 < n && s[j + 1] < sk) ++j;
+    int j1 = std::min(n - 1, j + 1);
+    float t = std::clamp((sk - s[j]) / std::max(1e-3f, s[j1] - s[j]), 0.f, 1.f);
+    Vector3 cc = Vector3Lerp(c[j], c[j1], t);
+    Vector3 rr = Vector3Normalize(Vector3Lerp(r[j], r[j1], t));
+    Vector3 ff{rr.z, 0, -rr.x};
+    float g = ground[j] + (ground[j1] - ground[j]) * t;
+    return {cc, rr, ff, g};
+}
+
+// ---- bridge concrete/stone substructure: deck slab, abutments, and piers
+Mesh bridgeSubMesh(const wmap::Map& M, const wmap::Bridge& br) {
     const auto& P = M.roads[br.road].pts;
     const int a = std::max(0, br.i0), z = std::min(int(P.size()) - 1, br.i1);
     if (z - a < 1) return Mesh{};
     MeshBuilder b;
-    const float W = HW + 1.25f;          // deck half width
-    const float slab = 1.0f;             // deck thickness
+    const float W = wmap::roadHalfWidth(M.roads[br.road].cls) + 1.15f;
+    const float slab = 0.65f;
     const int n = z - a + 1;
     std::vector<float> s(n, 0.f), ground(n);
     std::vector<Vector3> c(n), r(n);
     for (int j = 0; j < n; ++j) {
         const auto& p = P[a + j];
         if (j) s[j] = s[j - 1] + std::hypot(p.x - P[a + j - 1].x, p.z - P[a + j - 1].z);
-        c[j] = {p.x, p.y - 0.06f, p.z};
+        c[j] = {p.x, p.y - 0.05f, p.z};
         r[j] = rightOf(headingAt(P, a + j));
-        ground[j] = std::min(M.height(p.x, p.z), br.width > 0 ? br.level : 1e9f);
+        ground[j] = std::min(M.height(p.x, p.z), br.width > 0 ? br.level - 1.2f : 1e9f);
     }
     const float span = s.back();
-    // supports: the abutments at the ends, piers so that no arch is wider than ~22 m
-    int arches = std::max(1, int(std::ceil(span / 22.f)));
-    std::vector<float> sup;
-    for (int k = 0; k <= arches; ++k) sup.push_back(span * k / arches);
-    auto archUnder = [&](float sj, float deckBottom, float gnd) {
-        // the soffit of the arch the point sits in: springing low at the supports, the crown
-        // just under the deck
-        int k = std::min(arches - 1, int(sj / (span / arches)));
-        float s0 = sup[k], s1 = sup[k + 1], t = (sj - s0) / std::max(1e-3f, s1 - s0);
-        float clear = deckBottom - (gnd + 0.6f);
-        float rise = std::clamp(std::min(0.42f * (s1 - s0), clear * 0.8f), 0.6f, 14.f);
-        float spring = deckBottom - rise;
-        return spring + rise * std::sqrt(std::max(0.f, 1.f - (2 * t - 1) * (2 * t - 1)));
-    };
-    std::vector<Vector3> topL(n), topR(n), botL(n), botR(n), archL(n), archR(n), outL(n), outR(n), down(n, {0, -1, 0}), upv(n, {0, 1, 0});
-    std::vector<Vector3> parInL(n), parInR(n), parTopL(n), parTopR(n), parOutTopL(n), parOutTopR(n), inL(n), inR(n);
+    const int spans = std::max(1, int(std::ceil(span / 60.f)));
+    std::vector<Vector3> topL(n), topR(n), botL(n), botR(n), outL(n), outR(n), down(n, {0, -1, 0}), upv(n, {0, 1, 0});
     for (int j = 0; j < n; ++j) {
         Vector3 L = Vector3Add(c[j], Vector3Scale(r[j], -W)), R = Vector3Add(c[j], Vector3Scale(r[j], W));
         topL[j] = L; topR[j] = R;
         botL[j] = {L.x, L.y - slab, L.z};
         botR[j] = {R.x, R.y - slab, R.z};
-        float under = archUnder(s[j], c[j].y - slab, ground[j]);
-        archL[j] = {L.x, under, L.z};
-        archR[j] = {R.x, under, R.z};
         outL[j] = Vector3Negate(r[j]);
         outR[j] = r[j];
-        inL[j] = r[j];
-        inR[j] = Vector3Negate(r[j]);
-        // parapets: 1.05 m walls on the deck edges
-        Vector3 Li = Vector3Add(c[j], Vector3Scale(r[j], -(W - 0.45f))), Ri = Vector3Add(c[j], Vector3Scale(r[j], W - 0.45f));
-        parInL[j] = Li; parInR[j] = Ri;
-        parTopL[j] = {Li.x, Li.y + 1.05f, Li.z};
-        parTopR[j] = {Ri.x, Ri.y + 1.05f, Ri.z};
-        parOutTopL[j] = {L.x, L.y + 1.05f, L.z};
-        parOutTopR[j] = {R.x, R.y + 1.05f, R.z};
     }
-    // spandrel walls (deck edge down to the arch) on both faces, then the arch soffits
-    strip(b, archL, topL, outL, 0.25f);
-    strip(b, archR, topR, outR, 0.25f);
-    strip(b, archL, archR, down, 0.25f);
-    // the parapets: outer faces continue the spandrels up, inner faces and copings
-    strip(b, topL, parOutTopL, outL, 0.25f);
-    strip(b, topR, parOutTopR, outR, 0.25f);
-    strip(b, parInL, parTopL, inL, 0.25f);
-    strip(b, parInR, parTopR, inR, 0.25f);
-    strip(b, parTopL, parOutTopL, upv, 0.25f);
-    strip(b, parTopR, parOutTopR, upv, 0.25f);
-    // the deck surface under the tarmac ribbon (in case the ribbon is narrower)
+    // Thin concrete deck slab under the asphalt
+    strip(b, botL, topL, outL, 0.25f);
+    strip(b, botR, topR, outR, 0.25f);
+    strip(b, botL, botR, down, 0.25f);
     strip(b, topL, topR, upv, 0.25f);
-    // piers and abutments: tapered stone columns from the springing down into the ground
-    for (size_t k = 0; k < sup.size(); ++k) {
-        float sk = sup[k];
-        int j = 0;
-        while (j + 1 < n && s[j + 1] < sk) ++j;
-        int j1 = std::min(n - 1, j + 1);
-        float t = std::clamp((sk - s[j]) / std::max(1e-3f, s[j1] - s[j]), 0.f, 1.f);
-        Vector3 cc = Vector3Lerp(c[j], c[j1], t);
-        Vector3 rr = Vector3Normalize(Vector3Lerp(r[j], r[j1], t));
-        Vector3 ff{rr.z, 0, -rr.x};   // along the road (r = right, so forward is r rotated)
-        float gnd = std::min(M.height(cc.x, cc.z), br.width > 0 ? br.level - 1.f : 1e9f);
-        bool end = k == 0 || k + 1 == sup.size();
-        float top = cc.y - slab;
-        if (!end) top = archUnder(sk + 0.01f, cc.y - slab, gnd);   // pier tops carry the springing
-        float bottom = gnd - 2.5f;
-        if (top - bottom < 0.5f) continue;
-        float halfAlong = end ? 2.2f : std::clamp(0.06f * (top - bottom) + 1.0f, 1.1f, 2.6f);
-        float halfAcross = W + (end ? 0.6f : 0.3f);
-        float taper = end ? 0.f : std::min(0.025f * (top - bottom), 1.2f);   // wider at the foot
-        Vector3 corners[8];
-        for (int q = 0; q < 8; ++q) {
-            float sa = (q & 1) ? 1.f : -1.f, sc = (q & 2) ? 1.f : -1.f;
-            bool low = q & 4;
-            float ha = halfAlong + (low ? taper : 0.f), hc = halfAcross + (low ? taper : 0.f);
-            Vector3 p = Vector3Add(cc, Vector3Add(Vector3Scale(ff, sa * ha), Vector3Scale(rr, sc * hc)));
-            p.y = low ? bottom : top;
-            corners[q] = p;
-        }
-        auto quad = [&](int i0, int i1, int i2, int i3, Vector3 out) {
-            unsigned short base = (unsigned short)(b.v.size() / 3);
-            b.add(corners[i0], out, {0, 0}); b.add(corners[i1], out, {1, 0});
-            b.add(corners[i2], out, {1, 1}); b.add(corners[i3], out, {0, 1});
-            triFacing(b, base, base + 1, base + 2, out);
-            triFacing(b, base, base + 2, base + 3, out);
+    // Concrete abutments at the ends and twin-column piers between spans
+    for (int k = 0; k <= spans; ++k) {
+        float sk = span * float(k) / spans;
+        auto S = sampleBridge(s, c, r, ground, sk);
+        bool end = k == 0 || k == spans;
+        float top = S.c.y - slab;
+        float bottom = S.gnd - 2.5f;
+        if (top - bottom < 0.4f) continue;
+        auto addPierBox = [&](Vector3 ctr, float yTop, float yBot, float ha, float hc, float taper) {
+            Vector3 corners[8];
+            for (int q = 0; q < 8; ++q) {
+                float sa = (q & 1) ? 1.f : -1.f, sc = (q & 2) ? 1.f : -1.f;
+                bool low = q & 4;
+                Vector3 p = Vector3Add(ctr, Vector3Add(Vector3Scale(S.f, sa * (ha + (low ? taper : 0.f))),
+                                                       Vector3Scale(S.r, sc * (hc + (low ? taper : 0.f)))));
+                p.y = low ? yBot : yTop;
+                corners[q] = p;
+            }
+            auto quad = [&](int i0, int i1, int i2, int i3, Vector3 out) {
+                unsigned short base = (unsigned short)(b.v.size() / 3);
+                b.add(corners[i0], out, {0, 0}); b.add(corners[i1], out, {1, 0});
+                b.add(corners[i2], out, {1, 1}); b.add(corners[i3], out, {0, 1});
+                triFacing(b, base, base + 1, base + 2, out);
+                triFacing(b, base, base + 2, base + 3, out);
+            };
+            quad(0, 1, 5, 4, Vector3Negate(S.r));
+            quad(2, 3, 7, 6, S.r);
+            quad(0, 2, 6, 4, Vector3Negate(S.f));
+            quad(1, 3, 7, 5, S.f);
+            quad(0, 1, 3, 2, {0, 1, 0});
         };
-        quad(0, 1, 5, 4, Vector3Negate(rr));   // (q&2)=0: the -r face
-        quad(2, 3, 7, 6, rr);
-        quad(0, 2, 6, 4, Vector3Negate(ff));
-        quad(1, 3, 7, 5, ff);
-        // cutwater cap / pier cap
-        quad(0, 1, 3, 2, {0, 1, 0});
+        if (end) {
+            addPierBox(S.c, top + 0.1f, bottom, 1.8f, W + 0.55f, 0.35f);
+        } else {
+            // Pier cap beam + two concrete columns (Pittsburgh-style portal pier)
+            float capBot = std::max(bottom + 0.8f, top - 1.35f);
+            addPierBox(S.c, top, capBot, 1.15f, W + 0.45f, 0.f);
+            for (float side : {-1.f, 1.f}) {
+                Vector3 colC = Vector3Add(S.c, Vector3Scale(S.r, side * (W - 0.85f)));
+                addPierBox(colC, capBot, bottom, 0.95f, 0.95f, std::min(0.45f, 0.02f * (capBot - bottom)));
+            }
+        }
+    }
+    return b.build();
+}
+
+// ---- dynamic Pittsburgh-style iron/steel tied-arch & Warren truss superstructure
+// All structural members keep constant real-world dimensions; longer/taller bridges grow
+// proportionally by adding more bays/spokes, taller arches, multi-span arches, and pier bracing.
+Mesh bridgeSteelMesh(const wmap::Map& M, const wmap::Bridge& br) {
+    const auto& P = M.roads[br.road].pts;
+    const int a = std::max(0, br.i0), z = std::min(int(P.size()) - 1, br.i1);
+    if (z - a < 1) return Mesh{};
+    MeshBuilder b;
+    const float W = wmap::roadHalfWidth(M.roads[br.road].cls) + 1.15f;
+    const int n = z - a + 1;
+    std::vector<float> s(n, 0.f), ground(n);
+    std::vector<Vector3> c(n), r(n);
+    for (int j = 0; j < n; ++j) {
+        const auto& p = P[a + j];
+        if (j) s[j] = s[j - 1] + std::hypot(p.x - P[a + j - 1].x, p.z - P[a + j - 1].z);
+        c[j] = {p.x, p.y - 0.05f, p.z};
+        r[j] = rightOf(headingAt(P, a + j));
+        ground[j] = std::min(M.height(p.x, p.z), br.width > 0 ? br.level - 1.2f : 1e9f);
+    }
+    const float span = s.back();
+    if (span < 2.f) return Mesh{};
+
+    // Fixed physical structural dimensions (identical across all bridge sizes)
+    constexpr float BAY = 5.0f;           // fixed hanger / truss bay spacing (m)
+    constexpr float TRUSS_BOT = -0.58f;   // lower deck chord below road surface
+    constexpr float TRUSS_TOP =  1.25f;   // upper deck chord / guardrail height
+    constexpr float ARCH_DEPTH = 1.15f;   // vertical depth between upper & lower arch rib chords
+    constexpr float HEADROOM = 5.2f;      // minimum vertical clearance for overhead cross-bracing
+
+    const int spans = std::max(1, int(std::ceil(span / 60.f)));
+    for (int sp = 0; sp < spans; ++sp) {
+        float s0 = span * float(sp) / spans;
+        float s1 = span * float(sp + 1) / spans;
+        float L = s1 - s0;
+        int nBays = std::max(2, int(std::lround(L / BAY)));
+        bool hasArch = L >= 13.f;
+        float archRise = std::clamp(L * 0.24f, 4.8f, 16.5f);
+
+        std::vector<BridgeSample> st(nBays + 1);
+        for (int i = 0; i <= nBays; ++i)
+            st[i] = sampleBridge(s, c, r, ground, s0 + L * float(i) / nBays);
+
+        // 1. Deck-level Warren side trusses (left & right) + under-deck floor beams
+        for (int i = 0; i <= nBays; ++i) {
+            Vector3 bL = Vector3Add(st[i].c, Vector3Scale(st[i].r, -W)); bL.y += TRUSS_BOT;
+            Vector3 bR = Vector3Add(st[i].c, Vector3Scale(st[i].r,  W)); bR.y += TRUSS_BOT;
+            Vector3 tL = Vector3Add(st[i].c, Vector3Scale(st[i].r, -W)); tL.y += TRUSS_TOP;
+            Vector3 tR = Vector3Add(st[i].c, Vector3Scale(st[i].r,  W)); tR.y += TRUSS_TOP;
+            // Under-deck transverse floor beam
+            addBeam(b, bL, bR, 0.14f, 0.20f);
+            // Vertical truss posts at each bay station
+            addBeam(b, bL, tL, 0.11f, 0.11f, st[i].f);
+            addBeam(b, bR, tR, 0.11f, 0.11f, st[i].f);
+            if (i < nBays) {
+                Vector3 nbL = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r, -W)); nbL.y += TRUSS_BOT;
+                Vector3 nbR = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r,  W)); nbR.y += TRUSS_BOT;
+                Vector3 ntL = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r, -W)); ntL.y += TRUSS_TOP;
+                Vector3 ntR = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r,  W)); ntR.y += TRUSS_TOP;
+                // Continuous top & bottom side chords
+                addBeam(b, bL, nbL, 0.16f, 0.16f);
+                addBeam(b, bR, nbR, 0.16f, 0.16f);
+                addBeam(b, tL, ntL, 0.13f, 0.13f);
+                addBeam(b, tR, ntR, 0.13f, 0.13f);
+                // Warren V-diagonals on both deck sides (half-bay chevron, like the Pittsburgh bridge deck)
+                auto midS = sampleBridge(s, c, r, ground, s0 + L * (float(i) + 0.5f) / nBays);
+                Vector3 mtL = Vector3Add(midS.c, Vector3Scale(midS.r, -W)); mtL.y += TRUSS_TOP;
+                Vector3 mtR = Vector3Add(midS.c, Vector3Scale(midS.r,  W)); mtR.y += TRUSS_TOP;
+                addBeam(b, bL, mtL, 0.09f, 0.09f);
+                addBeam(b, mtL, nbL, 0.09f, 0.09f);
+                addBeam(b, bR, mtR, 0.09f, 0.09f);
+                addBeam(b, mtR, nbR, 0.09f, 0.09f);
+            }
+        }
+
+        // 2. Twin parabolic open-web steel tied arches + vertical hanger spokes + overhead X-bracing
+        if (hasArch) {
+            auto archLowY = [&](int i) {
+                float u = float(i) / nBays;
+                return st[i].c.y + TRUSS_BOT + 4.f * u * (1.f - u) * archRise;
+            };
+            auto archHiY = [&](int i) {
+                float u = float(i) / nBays;
+                // Upper chord tapers slightly toward the springings for a classic tied-arch silhouette
+                float d = ARCH_DEPTH * (0.45f + 0.55f * std::sin(3.14159265f * u));
+                return archLowY(i) + d;
+            };
+            for (int i = 0; i <= nBays; ++i) {
+                float yLo = archLowY(i), yHi = archHiY(i);
+                Vector3 aLoL = Vector3Add(st[i].c, Vector3Scale(st[i].r, -W)); aLoL.y = yLo;
+                Vector3 aLoR = Vector3Add(st[i].c, Vector3Scale(st[i].r,  W)); aLoR.y = yLo;
+                Vector3 aHiL = Vector3Add(st[i].c, Vector3Scale(st[i].r, -W)); aHiL.y = yHi;
+                Vector3 aHiR = Vector3Add(st[i].c, Vector3Scale(st[i].r,  W)); aHiR.y = yHi;
+                // Vertical web post between lower & upper arch chords
+                if (i > 0 && i < nBays) {
+                    addBeam(b, aLoL, aHiL, 0.11f, 0.11f, st[i].f);
+                    addBeam(b, aLoR, aHiR, 0.11f, 0.11f, st[i].f);
+                    // Vertical hanger "spokes" connecting the arch down to the deck truss
+                    Vector3 dL = Vector3Add(st[i].c, Vector3Scale(st[i].r, -W)); dL.y += TRUSS_TOP;
+                    Vector3 dR = Vector3Add(st[i].c, Vector3Scale(st[i].r,  W)); dR.y += TRUSS_TOP;
+                    if (yLo > dL.y + 0.25f) {
+                        addBeam(b, dL, aLoL, 0.10f, 0.10f, st[i].f);
+                        addBeam(b, dR, aLoR, 0.10f, 0.10f, st[i].f);
+                    }
+                    // Overhead lateral struts when above vehicle/cyclist headroom
+                    if (yLo - st[i].c.y >= HEADROOM) {
+                        addBeam(b, aLoL, aLoR, 0.12f, 0.12f);
+                        addBeam(b, aHiL, aHiR, 0.12f, 0.12f);
+                    }
+                }
+                if (i < nBays) {
+                    float nyLo = archLowY(i + 1), nyHi = archHiY(i + 1);
+                    Vector3 naLoL = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r, -W)); naLoL.y = nyLo;
+                    Vector3 naLoR = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r,  W)); naLoR.y = nyLo;
+                    Vector3 naHiL = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r, -W)); naHiL.y = nyHi;
+                    Vector3 naHiR = Vector3Add(st[i + 1].c, Vector3Scale(st[i + 1].r,  W)); naHiR.y = nyHi;
+                    // Twin box-girder arch ribs (lower & upper chords)
+                    addBeam(b, aLoL, naLoL, 0.18f, 0.20f);
+                    addBeam(b, aLoR, naLoR, 0.18f, 0.20f);
+                    addBeam(b, aHiL, naHiL, 0.18f, 0.20f);
+                    addBeam(b, aHiR, naHiR, 0.18f, 0.20f);
+                    // Open-web diagonal lacing inside each arch rib
+                    addBeam(b, aLoL, naHiL, 0.085f, 0.085f);
+                    addBeam(b, aLoR, naHiR, 0.085f, 0.085f);
+                    // Overhead X-bracing between left & right arches where both stations clear headroom
+                    if (yLo - st[i].c.y >= HEADROOM && nyLo - st[i + 1].c.y >= HEADROOM) {
+                        addBeam(b, aHiL, naHiR, 0.09f, 0.09f);
+                        addBeam(b, aHiR, naHiL, 0.09f, 0.09f);
+                    }
+                }
+            }
+        }
+
+        // 3. Tall-pier steel X-bracing between twin columns when bridge sits high above the river
+        if (sp > 0) {
+            const auto& S = st[0];
+            float yTop = S.c.y - 2.0f;
+            float yBot = S.gnd + 0.5f;
+            float h = yTop - yBot;
+            if (h > 4.5f) {
+                int tiers = std::max(1, int(std::lround(h / 5.5f)));
+                for (int t = 0; t < tiers; ++t) {
+                    float ya = yBot + h * float(t) / tiers;
+                    float yb = yBot + h * float(t + 1) / tiers;
+                    Vector3 pL0 = Vector3Add(S.c, Vector3Scale(S.r, -(W - 0.85f))); pL0.y = ya;
+                    Vector3 pR0 = Vector3Add(S.c, Vector3Scale(S.r,  (W - 0.85f))); pR0.y = ya;
+                    Vector3 pL1 = Vector3Add(S.c, Vector3Scale(S.r, -(W - 0.85f))); pL1.y = yb;
+                    Vector3 pR1 = Vector3Add(S.c, Vector3Scale(S.r,  (W - 0.85f))); pR1.y = yb;
+                    addBeam(b, pL0, pR1, 0.13f, 0.13f);
+                    addBeam(b, pR0, pL1, 0.13f, 0.13f);
+                    addBeam(b, pL0, pR0, 0.13f, 0.13f);
+                }
+            }
+        }
     }
     return b.build();
 }
@@ -381,13 +559,15 @@ void Renderer::updateStructures() {
     for (size_t i = 0; i < M->bridges.size(); ++i) {
         const auto& B = M->bridges[i];
         if (B.road < 0) continue;
-        keep(0, int(i), M->roads[B.road].pts, B.i0, B.i1, [&] { return bridgeMesh(*M, B); });
+        keep(0, int(i), M->roads[B.road].pts, B.i0, B.i1, [&] { return bridgeSubMesh(*M, B); });
+        keep(2, int(i), M->roads[B.road].pts, B.i0, B.i1, [&] { return bridgeSteelMesh(*M, B); });
     }
 }
 
 void Renderer::drawStructures(bool sp, const Vector3& focus, float radius) {
     if (!structMap_) return;
-    const Color stone{152, 144, 130, 255};
+    const Color concrete{152, 148, 140, 255};
+    const Color ironSteel{88, 96, 106, 255};
     for (auto& [k, st] : structs_) {
         if (!st.mesh.vaoId) continue;
         bool near = sp ? (std::fabs(st.center.x - focus.x) < radius + st.radius && std::fabs(st.center.z - focus.z) < radius + st.radius)
@@ -395,7 +575,8 @@ void Renderer::drawStructures(bool sp, const Vector3& focus, float radius) {
         if (!near) continue;
         // concrete lining: the shaders' tunnel map keeps the daylight out, its lamps light it
         if (k.first == 1) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), {150, 149, 144, 255}, 0.8f, 0.12f, sp);
-        else drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), stone, 0.9f, 0.08f, sp, 3);
+        else if (k.first == 2) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), ironSteel, 0.42f, 0.72f, sp, 0);
+        else drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), concrete, 0.86f, 0.08f, sp, 3);
     }
     // no portal geometry: the terrain shader cuts the hillside to the tube's arch (World.cpp)
     if (!sp)

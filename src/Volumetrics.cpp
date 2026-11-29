@@ -428,8 +428,15 @@ void Renderer::renderVolumetrics(const SceneState& s) {
         setF(sh, "time", time_);
         setV4(sh, "shapeDim", volShapeDim_);
         setV4(sh, "detailDim", volDetailDim_);
-        setV3(sh, "sunDir", L_.sunDir);
-        setV3(sh, "sunCloudCol", L_.sunRaw);
+        // Cloud light: sun by day, moon by night — always using the true sky direction (azimuth)
+        // of the sun/moon so light rays and silver-lining hit clouds from the exact body in the sky.
+        float moonVis = smooth(-0.05f, 0.08f, L_.moonDir.y) * (0.35f + 0.65f * L_.moonIllum) * L_.night;
+        Vector3 moonCloudCol = Vector3Scale({0.58f, 0.72f, 1.00f}, moonVis * 1.25f);
+        bool useMoon = L_.night > 0.45f && L_.moonDir.y > -0.05f;
+        Vector3 clDir = useMoon ? L_.moonDir : L_.sunDir;
+        if (clDir.y < 0.04f) { clDir.y = 0.04f; clDir = Vector3Normalize(clDir); }
+        setV3(sh, "sunDir", clDir);
+        setV3(sh, "sunCloudCol", useMoon ? moonCloudCol : L_.sunRaw);
         setV3(sh, "lightDirF", L_.lightDir);
         setV3(sh, "lightColF", L_.lightColor);
         setV3(sh, "skyZenith", L_.zenith);

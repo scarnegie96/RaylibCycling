@@ -60,6 +60,29 @@ void App::drawDeviceList(Rectangle L) {
         }
         y += 74;
     }
+    // Wired / wireless game controllers (Xbox, PlayStation, Switch Pro, 8BitDo, etc.)
+    {
+        std::string padNames;
+        int nPads = 0;
+        for (int g = 0; g < 4; ++g) {
+            if (!IsGamepadAvailable(g)) continue;
+            const char* nm = GetGamepadName(g);
+            if (!padNames.empty()) padNames += ", ";
+            padNames += (nm && *nm) ? nm : "Gamepad";
+            ++nPads;
+        }
+        Rectangle c{x, y, w, 64};
+        panel(c, ui::PANEL2);
+        DrawCircle(int(c.x + 20), int(c.y + 32), 7, nPads > 0 ? GOOD : FAINT);
+        text("Game controller (USB / Bluetooth)", c.x + 38, c.y + 8, F::Body, TEXT);
+        text(nPads > 0 ? padNames : "Connect any wired or wireless controller - configure buttons in Profile > Controls", c.x + 38, c.y + 36, F::Small, DIM, 14);
+        if (button({c.x + c.width - 130, c.y + 14, 116, 36}, "Controls")) {
+            page_ = PProfile;
+            profileTab_ = 4;
+            devicesModal_ = false;
+        }
+        y += 74;
+    }
     std::snprintf(b, sizeof b, "Live:  %s W   %s rpm   %s bpm", live.connected ? std::to_string(int(live.powerW)).c_str() : "--",
                   live.connected ? std::to_string(int(live.cadenceRpm)).c_str() : "--", live.heartRate ? std::to_string(int(*live.heartRate)).c_str() : "--");
     text(b, x, y, F::Body, TEXT);
@@ -227,8 +250,8 @@ void App::drawSimPanel(Rectangle r, bool compact) {
 
 // ------------------------------------------------------------------ profile
 void App::drawProfilePage(Rectangle r) {
-    int t = segmented({r.x, r.y, 680, 40}, {"Rider & training", "Connections", "World", "Appearance"}, profileTab_);
-    if (t >= 0) profileTab_ = t;
+    int t = segmented({r.x, r.y, 780, 40}, {"Rider & training", "Connections", "World", "Appearance", "Controls"}, profileTab_);
+    if (t >= 0) { profileTab_ = t; rebindAct_ = -1; }
     Rectangle body{r.x, r.y + 56, r.width, r.height - 56};
     float colW = (body.width - 40) / 3;
     int d;
@@ -538,7 +561,7 @@ void App::drawProfilePage(Rectangle r) {
         DrawRectangleRoundedLinesEx(pv, 0.06f, 8, 1, LINE);
         y += pv.height + 18;
         textWrapped("The 3D world keeps its own colours; themes change the menus, cards and HUD.", {x, y, w, 40}, F::Small, FAINT, 13);
-    } else {
+    } else if (profileTab_ == 2) {
         // ---- world
         Rectangle A{body.x, body.y, colW, body.height};
         panel(A, ui::PANEL);
@@ -685,6 +708,142 @@ void App::drawProfilePage(Rectangle r) {
         y += 54;
         const char* keys[] = {"W  cycle the weather", "T  cycle the time of day", "M  sound on / off", "C  camera   V  2D / 3D"};
         for (auto* k : keys) { text(k, x, y, F::Small, FAINT, 14); y += 22; }
+    } else if (profileTab_ == 4) {
+        auto keyName = [](int k) -> std::string {
+            if (k <= 0) return "Unbound";
+            if (k >= KEY_A && k <= KEY_Z) return std::string(1, char('A' + (k - KEY_A)));
+            if (k >= KEY_ZERO && k <= KEY_NINE) return std::string(1, char('0' + (k - KEY_ZERO)));
+            switch (k) {
+                case KEY_SPACE: return "Space";
+                case KEY_TAB: return "Tab";
+                case KEY_ENTER: return "Enter";
+                case KEY_BACKSPACE: return "Backspace";
+                case KEY_LEFT_BRACKET: return "[";
+                case KEY_RIGHT_BRACKET: return "]";
+                case KEY_MINUS: return "-";
+                case KEY_EQUAL: return "=";
+                case KEY_COMMA: return ",";
+                case KEY_PERIOD: return ".";
+                case KEY_SLASH: return "/";
+                case KEY_SEMICOLON: return ";";
+                case KEY_APOSTROPHE: return "'";
+                case KEY_UP: return "Up";
+                case KEY_DOWN: return "Down";
+                case KEY_LEFT: return "Left";
+                case KEY_RIGHT: return "Right";
+                case KEY_PAGE_UP: return "Page Up";
+                case KEY_PAGE_DOWN: return "Page Down";
+                default: return "Key " + std::to_string(k);
+            }
+        };
+        auto padName = [](int b) -> std::string {
+            switch (b) {
+                case GAMEPAD_BUTTON_LEFT_FACE_UP: return "D-Pad Up";
+                case GAMEPAD_BUTTON_LEFT_FACE_RIGHT: return "D-Pad Right";
+                case GAMEPAD_BUTTON_LEFT_FACE_DOWN: return "D-Pad Down";
+                case GAMEPAD_BUTTON_LEFT_FACE_LEFT: return "D-Pad Left";
+                case GAMEPAD_BUTTON_RIGHT_FACE_UP: return "Y / Triangle";
+                case GAMEPAD_BUTTON_RIGHT_FACE_RIGHT: return "B / Circle";
+                case GAMEPAD_BUTTON_RIGHT_FACE_DOWN: return "A / Cross";
+                case GAMEPAD_BUTTON_RIGHT_FACE_LEFT: return "X / Square";
+                case GAMEPAD_BUTTON_LEFT_TRIGGER_1: return "LB / L1";
+                case GAMEPAD_BUTTON_LEFT_TRIGGER_2: return "LT / L2";
+                case GAMEPAD_BUTTON_RIGHT_TRIGGER_1: return "RB / R1";
+                case GAMEPAD_BUTTON_RIGHT_TRIGGER_2: return "RT / R2";
+                case GAMEPAD_BUTTON_MIDDLE_LEFT: return "Select / Share";
+                case GAMEPAD_BUTTON_MIDDLE: return "Home";
+                case GAMEPAD_BUTTON_MIDDLE_RIGHT: return "Start / Options";
+                case GAMEPAD_BUTTON_LEFT_THUMB: return "L3";
+                case GAMEPAD_BUTTON_RIGHT_THUMB: return "R3";
+                default: return "Unbound";
+            }
+        };
+        static const char* actNames[ACT_COUNT] = {
+            "Gear up (harder)", "Gear down (easier)", "Switch camera", "Pause / resume",
+            "New lap", "Nudge up (grade / ERG)", "Nudge down (grade / ERG)",
+            "Junction: turn left", "Junction: turn right", "Cycle weather",
+            "Cycle time of day", "Toggle HUD", "Toggle 2D / 3D", "Skip workout step"
+        };
+
+        // Live capture when rebinding
+        if (rebindAct_ >= 0) {
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                rebindAct_ = -1;
+            } else if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_DELETE)) {
+                if (rebindPad_) prefs_.padBind[rebindAct_] = -1;
+                else prefs_.keyBind[rebindAct_] = -1;
+                rebindAct_ = -1;
+                changed = true;
+            } else if (rebindPad_) {
+                int b = firstPadButtonPressed();
+                if (b > 0) {
+                    prefs_.padBind[rebindAct_] = b;
+                    rebindAct_ = -1;
+                    changed = true;
+                }
+            } else {
+                int k = GetKeyPressed();
+                if (k > 0 && k != KEY_ESCAPE) {
+                    prefs_.keyBind[rebindAct_] = k;
+                    rebindAct_ = -1;
+                    changed = true;
+                }
+            }
+        }
+
+        float cx = body.x + 24, cy = body.y + 20, cw = body.width - 48;
+        text("Controls & Game Controllers", cx, cy, F::Title, TEXT, 24);
+        if (button({cx + cw - 150, cy - 2, 150, 34}, "Reset defaults")) {
+            prefs_.resetBinds();
+            rebindAct_ = -1;
+            changed = true;
+            toast("Controls reset to defaults");
+        }
+        cy += 40;
+        // Connected controllers banner
+        std::string pads;
+        for (int g = 0; g < 4; ++g) {
+            if (!IsGamepadAvailable(g)) continue;
+            const char* nm = GetGamepadName(g);
+            if (!pads.empty()) pads += "  \xC2\xB7  ";
+            pads += (nm && *nm) ? nm : "Gamepad";
+        }
+        Rectangle pbox{cx, cy, cw, 40};
+        DrawRectangleRounded(pbox, 0.25f, 8, ui::PANEL2);
+        DrawCircle(int(pbox.x + 18), int(pbox.y + 20), 5, pads.empty() ? FAINT : GOOD);
+        text(pads.empty() ? "No game controller detected (connect Xbox, PlayStation, Switch Pro, or 8BitDo via USB or Bluetooth)" : ("Connected: " + pads),
+             pbox.x + 32, pbox.y + 11, F::Small, pads.empty() ? DIM : TEXT, 14);
+        cy += 52;
+
+        // 2-column table (split 7 actions left, 7 actions right so all 14 fit cleanly without scrolling)
+        float colW = (cw - 28) * 0.5f;
+        for (int side = 0; side < 2; ++side) {
+            float sx = cx + side * (colW + 28);
+            float sy = cy;
+            text("Action", sx, sy, F::Small, FAINT, 12);
+            text("Keyboard", sx + colW - 248, sy, F::Small, FAINT, 12);
+            text("Controller", sx + colW - 122, sy, F::Small, FAINT, 12);
+            sy += 22;
+            int i0 = side * 7, i1 = std::min(int(ACT_COUNT), i0 + 7);
+            for (int i = i0; i < i1; ++i) {
+                Rectangle row{sx, sy, colW, 38};
+                DrawRectangleRounded(row, 0.2f, 6, (i & 1) ? ui::PANEL2 : Color{0, 0, 0, 0});
+                text(actNames[i], sx + 8, sy + 10, F::Small, TEXT, 14);
+                bool waitK = rebindAct_ == i && !rebindPad_;
+                bool waitP = rebindAct_ == i && rebindPad_;
+                if (button({sx + colW - 250, sy + 4, 118, 30}, waitK ? "Press key..." : keyName(prefs_.keyBind[i]), waitK)) {
+                    rebindAct_ = waitK ? -1 : i;
+                    rebindPad_ = false;
+                }
+                if (button({sx + colW - 124, sy + 4, 120, 30}, waitP ? "Press btn..." : padName(prefs_.padBind[i]), waitP)) {
+                    rebindAct_ = waitP ? -1 : i;
+                    rebindPad_ = true;
+                }
+                sy += 42;
+            }
+        }
+        text("Click any binding and press a key or controller button. Esc cancels, Backspace clears. Zwift Click / Play shifters also work automatically.",
+             cx, cy + 7 * 42 + 30, F::Small, FAINT, 13);
     }
     if (changed) store::save(prof_, prefs_);
 }

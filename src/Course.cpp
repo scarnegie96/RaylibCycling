@@ -148,6 +148,9 @@ void Course::buildWorld(const Route& route, std::shared_ptr<const wmap::Map> wor
         pts_[i].pos = {a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f};
         pts_[i].dist = float(t);
         pts_[i].kind = f < 0.5f ? a.kind : b.kind;
+        pts_[i].cls = f < 0.5f ? a.cls : b.cls;
+        pts_[i].surface = f < 0.5f ? a.surface : b.surface;
+        pts_[i].halfW = wmap::roadHalfWidth(a.cls) * (1.f - f) + wmap::roadHalfWidth(b.cls) * f;
     }
     const size_t n = pts_.size();
     auto idx = [&](long i) { return loop ? size_t(((i % long(n)) + long(n)) % long(n)) : size_t(std::clamp<long>(i, 0, long(n) - 1)); };

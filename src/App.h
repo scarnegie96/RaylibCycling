@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <ctime>
 #include <deque>
 #include <functional>
@@ -6,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "Ble.h"
@@ -48,6 +50,10 @@ private:
     void updateWorld(float dt, double dist);
     SceneState scene();
     void handleRideKeys(float dt);
+    void pollGamepads();
+    bool padButtonPressed(int btn) const;
+    int firstPadButtonPressed() const;
+    bool actPressed(int act, bool allowRepeat = false) const;
     void handleEvents();
     void hrAlerts();
     void toast(const std::string& s, Color c = ui::TEXT);
@@ -281,9 +287,19 @@ private:
     std::vector<weather::Place> placeResults_;
     double ftpOnOpen_ = 0;
     int profileTab_ = 0;
+    int rebindAct_ = -1;
+    bool rebindPad_ = false;
+    bool padSeen_[4] = {};
+    bool padLT_[4] = {}, padRT_[4] = {};
+    bool padLTPressed_[4] = {}, padRTPressed_[4] = {};
 
     // ride
     std::unique_ptr<RideEngine> eng_;
+    std::recursive_mutex engMu_;
+    std::thread engineThread_;
+    std::atomic<bool> engineRunning_{false};
+    void startEngineLoop();
+    void stopEngineLoop();
     std::string rideStartedAt_;
     std::time_t rideStart_ = 0;
     int enginePlanVersion_ = 0;

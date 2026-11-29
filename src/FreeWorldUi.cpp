@@ -17,7 +17,7 @@ using namespace ui;
 
 namespace {
 const char* CLIMATE_NAMES[4] = {"Any climate", "Temperate", "Desert", "Cold"};
-const int SIZES[4] = {10, 20, 30, 40};
+const int SIZES[2] = {5, 10};
 
 const char* compass(float dx, float dz) {
     // the map's north is -z (top of the minimap)
@@ -40,7 +40,7 @@ std::string placeLabel(const wmap::Map& M, float x, float z, int cls, float* tow
     }
     if (townDist) *townDist = td;
     if (townIdx) *townIdx = ti;
-    std::string road = cls == 0 ? "Main road" : "Minor road";
+    std::string road = cls == wmap::RoadPrimary ? "Main road" : (cls == wmap::RoadSecondary ? "Secondary road" : (cls == wmap::RoadLane ? "Country lane" : "Gravel track"));
     if (ti >= 0 && td < 450) return "In " + M.towns[ti].name;
     if (ti >= 0) return road + " near " + M.towns[ti].name;
     return road;
@@ -88,7 +88,7 @@ std::string App::spawnLabel(const MapPreview::Spawn& s, std::string* detail) con
     const auto& p = R.pts[std::clamp(s.idx, 0, int(R.pts.size()) - 1)];
     int ti = -1;
     float td = 1e30f;
-    std::string road = R.cls == 0 ? "Main road" : "Minor road";
+    std::string road = R.cls == wmap::RoadPrimary ? "Main road" : (R.cls == wmap::RoadSecondary ? "Secondary road" : (R.cls == wmap::RoadLane ? "Country lane" : "Gravel track"));
     std::string title = placeLabel(M, p.x, p.z, R.cls, &td, &ti);
     if (detail) {
         int n = int(R.pts.size());
@@ -113,23 +113,25 @@ void App::drawWorldOptions(float x, float& y, float w) {
     text("Size", x, y, F::Small, DIM);
     y += 22;
     int cur = 1;
-    for (int i = 0; i < 4; ++i) if (prefs_.mapSizeKm == SIZES[i]) cur = i;
-    int sz = segmented({x, y, w, 36}, {"10 km", "20 km", "30 km", "40 km"}, cur);
-    if (sz >= 0 && SIZES[sz] != prefs_.mapSizeKm) { prefs_.mapSizeKm = SIZES[sz]; changed = true; }
+    static const int WSIZES[3] = {5, 10, 20};
+    for (int i = 0; i < 3; ++i) if (prefs_.mapSizeKm == WSIZES[i]) cur = i;
+    int sz = segmented({x, y, w, 36}, {"5 km", "10 km", "20 km"}, cur);
+    if (sz >= 0 && WSIZES[sz] != prefs_.mapSizeKm) { prefs_.mapSizeKm = WSIZES[sz]; changed = true; }
     y += 46;
     text("Climate", x, y, F::Small, DIM);
     y += 22;
     int cl = segmented({x, y, w, 36}, {"Any", "Temperate", "Desert", "Cold"}, std::clamp(prefs_.mapClimate, 0, 3));
     if (cl >= 0 && cl != prefs_.mapClimate) { prefs_.mapClimate = cl; changed = true; }
     y += 46;
+    constexpr int MAX_SEED = 999999;
     int d = 0;
-    if (stepper({x, y, w - 148, 36}, "Seed", "#" + std::to_string(prefs_.mapSeed), &d, 90)) {
-        prefs_.mapSeed = (prefs_.mapSeed - 1 + d + 9999) % 9999 + 1;
+    if (stepper({x, y, w - 148, 36}, "Seed", "#" + std::to_string(prefs_.mapSeed), &d, 64)) {
+        prefs_.mapSeed = (prefs_.mapSeed - 1 + d + MAX_SEED) % MAX_SEED + 1;
         changed = true;
     }
     if (button({x + w - 136, y, 136, 36}, "Surprise me")) {
         std::mt19937 rng(std::random_device{}());
-        prefs_.mapSeed = int(rng() % 9999) + 1;
+        prefs_.mapSeed = int(rng() % MAX_SEED) + 1;
         changed = true;
     }
     y += 46;

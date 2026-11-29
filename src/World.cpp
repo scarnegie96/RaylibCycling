@@ -204,43 +204,68 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
         for (const auto& w : ways) {
             const size_t n = w.v.size();
             if (n < 2 || w.v[0].half * 2 < minW) continue;
-            auto section = [&](size_t i) {  // 5 vertices across the river at centreline vertex i
+            // Precompute fold-free cross-section positions so tight river bends never invert bank foam across the channel
+            std::vector<Vector3> rows(n * 5);
+            for (size_t i = 0; i < n; ++i) {
                 const auto& v = w.v[i];
                 const auto& pa = w.v[i > 0 ? i - 1 : i];
                 const auto& pb = w.v[i + 1 < n ? i + 1 : i];
                 float tx = pb.x - pa.x, tz = pb.z - pa.z, tl = std::max(1e-3f, std::hypot(tx, tz));
-                float rx = tz / tl, rz = -tx / tl;
+                float fx = tx / tl, fz = tz / tl;
+                float rx = fz, rz = -fx;
                 float we = v.half + 1.0f;  // edge just beyond the waterline
+                for (int c = 0; c < 5; ++c) {
+                    Vector3 q{v.x + rx * we * cols[c], v.level, v.z + rz * we * cols[c]};
+                    if (i > 0) {
+                        const Vector3& prev = rows[(i - 1) * 5 + c];
+                        float along = (q.x - prev.x) * fx + (q.z - prev.z) * fz;
+                        if (along < 0.08f) {
+                            float push = 0.08f - along;
+                            q.x += fx * push;
+                            q.z += fz * push;
+                        }
+                    }
+                    rows[i * 5 + c] = q;
+                }
+            }
+            auto emitRow = [&](size_t i) {
+                const auto& v = w.v[i];
                 float speed = std::hypot(v.vx, v.vz);
                 unsigned short first = 0;
                 for (int c = 0; c < 5; ++c) {
-                    unsigned short id = wb.add({v.x + rx * we * cols[c], v.level, v.z + rz * we * cols[c]}, {0, 1, 0}, {v.vx, v.vz},
-                                               {u8(std::fabs(cols[c])), u8(speed / 3.f), 0, 255});
+                    unsigned short id = wb.add(rows[i * 5 + c], {0, 1, 0}, {v.vx, v.vz},
+                                               {u8(std::fabs(cols[c])), u8(speed / 4.2f), 0, 255});
                     if (c == 0) first = id;
                 }
                 return first;
             };
+            unsigned short prevBase = 0;
+            bool havePrev = false;
             for (size_t i = 0; i + 1 < n; ++i) {
                 float mx = 0.5f * (w.v[i].x + w.v[i + 1].x), mz = 0.5f * (w.v[i].z + w.v[i + 1].z);
-                if (mx < x0 || mx >= x0 + CS || mz < z0 || mz >= z0 + CS) continue;  // owned by another chunk
+                if (mx < x0 || mx >= x0 + CS || mz < z0 || mz >= z0 + CS) { havePrev = false; continue; }
                 if (wb.v.size() / 3 > 60000) break;
-                unsigned short a0 = section(i), b0 = section(i + 1);
+                unsigned short a0 = havePrev ? prevBase : emitRow(i);
+                unsigned short b0 = emitRow(i + 1);
                 for (int c = 0; c < 4; ++c) {
                     wb.tri(a0 + c, a0 + c + 1, b0 + c);
                     wb.tri(a0 + c + 1, b0 + c + 1, b0 + c);
                 }
+                prevBase = b0;
+                havePrev = true;
             }
         }
-        if (WM) {   // a generated world's lakes follow their basins: a water quad per grid cell
+        if (WM) {   // a generated world's lakes follow their basins: flat water sheet clipped cleanly by the smooth terrain contour
             std::vector<terrain::LakeCell> lc;
             F.lakeCellsIn(x0, z0, x0 + CS, z0 + CS, lc);
             for (const auto& L : lc) {
                 if (wb.v.size() / 3 > 60000) break;
                 float hsz = L.size * 0.5f + 0.6f;
-                unsigned short a0 = wb.add({L.x - hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {u8(0.8f), 0, 0, 255});
-                wb.add({L.x + hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {u8(0.8f), 0, 0, 255});
-                wb.add({L.x + hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {u8(0.8f), 0, 0, 255});
-                wb.add({L.x - hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {u8(0.8f), 0, 0, 255});
+                // r = 0 (open water): FS_WATER uses true physical depth vDepth for smooth curved shoreline & shoreline-only foam
+                unsigned short a0 = wb.add({L.x - hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
+                wb.add({L.x + hsz, L.level, L.z - hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
+                wb.add({L.x + hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
+                wb.add({L.x - hsz, L.level, L.z + hsz}, {0, 1, 0}, {0, 0}, {0, 0, 0, 255});
                 wb.tri(a0, a0 + 2, a0 + 1);
                 wb.tri(a0, a0 + 3, a0 + 2);
             }
@@ -266,12 +291,40 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
             }
         }
     }
-    // a generated world's other roads: ribbons like the ridden road's, built per chunk
+    // a generated world's other roads + stitched junction aprons & stop/give-way markings
     if (WM && j.lod <= 2) {
         MeshBuilder& rb = d.roads;
-        const float W = 2 * hw;
         const float outerM = 3.0f, midM = 0.85f, edgeM = 0.25f;
-        const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
+        auto surfCol = [](int surf, int cls, bool nearJunc) -> Color {
+            unsigned char r = surf == wmap::SurfGravel ? 255 : 0;
+            unsigned char g = surf == wmap::SurfDirt ? 255 : 0;
+            unsigned char b = surf == wmap::SurfCobble ? 255 : 0;
+            // Suppress road stripes inside/immediately entering a junction apron
+            unsigned char a = nearJunc ? 0 : (surf == wmap::SurfAsphalt ? (cls == wmap::RoadPrimary ? 255 : cls == wmap::RoadSecondary ? 140 : 0) : 0);
+            return {r, g, b, a};
+        };
+        auto nodeDomSurf = [&](int ni, float& maxHW) -> int {
+            maxHW = 2.5f;
+            int dom = wmap::SurfDirt;
+            if (ni < 0 || ni >= int(WM->nodes.size())) return wmap::SurfAsphalt;
+            for (int r : WM->nodes[ni].roads) {
+                const auto& RD = WM->roads[r];
+                maxHW = std::max(maxHW, wmap::roadHalfWidth(RD.cls));
+                int s = RD.pts.empty() ? wmap::SurfAsphalt : (RD.a == ni ? RD.pts.front().surface : RD.pts.back().surface);
+                if (s == wmap::SurfAsphalt || (s == wmap::SurfCobble && dom != wmap::SurfAsphalt)) dom = s;
+                else if (s == wmap::SurfGravel && dom == wmap::SurfDirt) dom = s;
+            }
+            return dom;
+        };
+        auto lerpCol = [](Color a, Color b, float t) -> Color {
+            t = std::clamp(t, 0.f, 1.f);
+            return {
+                (unsigned char)std::lround(a.r + (b.r - a.r) * t),
+                (unsigned char)std::lround(a.g + (b.g - a.g) * t),
+                (unsigned char)std::lround(a.b + (b.b - a.b) * t),
+                (unsigned char)std::lround(a.a + (b.a - a.a) * t),
+            };
+        };
         std::map<int, std::vector<int>> segs;   // road -> segments whose midpoint is in this chunk
         const float HC = 64.f;
         for (int gz = int(std::floor(z0 / HC)) - 1; gz <= int(std::floor((z0 + CS) / HC)) + 1; ++gz)
@@ -283,23 +336,34 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                     const auto& bb = WM->roads[r.a].pts[r.b + 1];
                     float mx = 0.5f * (a.x + bb.x), mz = 0.5f * (a.z + bb.z);
                     if (mx < x0 || mx >= x0 + CS || mz < z0 || mz >= z0 + CS) continue;
-                    if (C.roadDistance(mx, mz) < 1.5f) continue;   // the ridden road has its own
+                    // Only skip segments running directly along the ridden road (both ends on it),
+                    // so incoming branch roads always reach all the way into the junction apron.
+                    if (C.roadDistance(a.x, a.z) < 2.0f && C.roadDistance(bb.x, bb.z) < 2.0f) continue;
                     segs[r.a].push_back(r.b);
                 }
             }
         const auto rbridges = F.bridgesNear(x0 + CS / 2, z0 + CS / 2, CS);
         auto ground = [&](float wx, float wz) { return (fine ? F.sample(wx, wz) : F.macro(wx, wz)).h; };
         for (auto& [rid, list] : segs) {
-            const auto& P = WM->roads[rid].pts;
+            const auto& RD = WM->roads[rid];
+            const auto& P = RD.pts;
+            const float rhw = wmap::roadHalfWidth(RD.cls);
+            const bool juncA = RD.a >= 0 && WM->nodes[RD.a].roads.size() >= 3;
+            const bool juncB = RD.b >= 0 && WM->nodes[RD.b].roads.size() >= 3;
+            float maxHWA = rhw, maxHWB = rhw;
+            const int domA = nodeDomSurf(RD.a, maxHWA);
+            const int domB = nodeDomSurf(RD.b, maxHWB);
             std::sort(list.begin(), list.end());
             list.erase(std::unique(list.begin(), list.end()), list.end());
             size_t s0 = 0;
             while (s0 < list.size()) {
                 size_t s1 = s0;
                 while (s1 + 1 < list.size() && list[s1 + 1] == list[s1] + 1) ++s1;
-                if (rb.v.size() / 3 > 58000) break;
+                if (rb.v.size() / 3 > 56000) break;
                 int first = list[s0], last = list[s1] + 1;
                 unsigned short base = (unsigned short)(rb.v.size() / 3);
+                Vector3 prevPts[6]{};
+                bool havePrev = false;
                 for (int i = first; i <= last; ++i) {
                     const auto& p = P[i];
                     const auto& pa = P[std::max(0, i - 1)];
@@ -309,27 +373,58 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                     float grade = gl > 0.1f ? (pb.y - pa.y) / gl : 0.f;
                     Vector3 r = rightOf(hd);
                     Vector3 f = Vector3Normalize({std::sin(hd), grade, std::cos(hd)});
-                    Vector3 c{p.x, p.y + 0.015f, p.z};
+                    float dA = RD.a >= 0 ? std::hypot(p.x - WM->nodes[RD.a].x, p.z - WM->nodes[RD.a].z) : 1e9f;
+                    float dB = RD.b >= 0 ? std::hypot(p.x - WM->nodes[RD.b].x, p.z - WM->nodes[RD.b].z) : 1e9f;
+                    float dJ = 1e9f;
+                    if (juncA) dJ = std::min(dJ, dA);
+                    if (juncB) dJ = std::min(dJ, dB);
+                    // Smoothly widen narrow branches & blend their surface material into the meeting road over 14 m
+                    float blendA = smooth(maxHWA + 14.f, maxHWA + 0.5f, dA);
+                    float blendB = smooth(maxHWB + 14.f, maxHWB + 0.5f, dB);
+                    float flareA = smooth(maxHWA + 8.f, maxHWA, dA);
+                    float flareB = smooth(maxHWB + 8.f, maxHWB, dB);
+                    float curHW = std::max(rhw + (maxHWA - rhw) * flareA, rhw + (maxHWB - rhw) * flareB);
+                    const float W = 2.f * curHW;
+                    const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
+                    const bool inApron = dJ < std::max(maxHWA, maxHWB) + 2.2f;
+                    Vector3 c{p.x, p.y + (inApron ? 0.010f : 0.015f), p.z};
                     bool deck = p.kind != 0;
                     Vector3 pts[6];
                     for (int k = 0; k < 6; ++k) {
                         float off = (us[k] - 0.5f) * W;
                         Vector3 q = Vector3Add(c, Vector3Scale(r, off));
                         float ao = std::fabs(off);
-                        if (deck && ao > hw + edgeM + 0.01f) q.y = c.y - 0.03f;
-                        else if (ao > hw + edgeM + 0.01f) {
+                        // Tuck road verges below the junction apron so shoulders never cut across intersecting asphalt
+                        if (inApron && ao > curHW + edgeM + 0.01f) q.y = c.y - 0.09f;
+                        else if (deck && ao > curHW + edgeM + 0.01f) q.y = c.y - 0.03f;
+                        else if (ao > curHW + edgeM + 0.01f) {
                             float ty = ground(q.x, q.z) + 0.035f;
-                            if (ao < hw + midM + 0.01f) q.y = std::min(c.y - 0.04f, std::max(ty, c.y - 0.12f));
+                            if (ao < curHW + midM + 0.01f) q.y = std::min(c.y - 0.04f, std::max(ty, c.y - 0.12f));
                             else q.y = ty;
+                        }
+                        // Anti-fold guard on tight bends: never let inner edge fold behind previous row
+                        if (havePrev) {
+                            Vector3 dp = Vector3Subtract(q, prevPts[k]);
+                            float along = dp.x * f.x + dp.z * f.z;
+                            if (along < 0.05f) {
+                                float push = 0.05f - along;
+                                q.x += f.x * push;
+                                q.z += f.z * push;
+                            }
                         }
                         pts[k] = q;
                     }
+                    Color col = surfCol(p.surface, p.cls, dJ < curHW + 4.5f);
+                    if (blendA > 0.01f && domA != p.surface) col = lerpCol(col, surfCol(domA, p.cls, true), blendA);
+                    if (blendB > 0.01f && domB != p.surface) col = lerpCol(col, surfCol(domB, p.cls, true), blendB);
                     for (int k = 0; k < 6; ++k) {
                         Vector3 acrossV = Vector3Subtract(pts[std::min(5, k + 1)], pts[std::max(0, k - 1)]);
                         Vector3 nn = Vector3Normalize(Vector3CrossProduct(acrossV, f));
                         if (nn.y < 0) nn = Vector3Negate(nn);
-                        rb.add(pts[k], nn, {us[k], i * 5.f});
+                        rb.add(pts[k], nn, {us[k], i * 5.f}, col);
+                        prevPts[k] = pts[k];
                     }
+                    havePrev = true;
                 }
                 int rows = last - first + 1;
                 for (int i = 0; i < rows - 1; ++i)
@@ -339,6 +434,92 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                         rb.tri(b0, a1, b1);
                     }
                 s0 = s1 + 1;
+            }
+        }
+        // Stitched junction apron pads + stop/give-way markings for every 3+ way junction in this chunk
+        for (size_t ni = 0; ni < WM->nodes.size(); ++ni) {
+            const auto& nd = WM->nodes[ni];
+            if (nd.roads.size() < 3) continue;
+            if (nd.x < x0 || nd.x >= x0 + CS || nd.z < z0 || nd.z >= z0 + CS) continue;
+            if (rb.v.size() / 3 > 58000) break;
+            float maxHW = 2.5f;
+            int bestCls = wmap::RoadGravel;
+            int domSurf = wmap::SurfDirt;
+            for (int r : nd.roads) {
+                const auto& RD = WM->roads[r];
+                maxHW = std::max(maxHW, wmap::roadHalfWidth(RD.cls));
+                bestCls = std::min(bestCls, RD.cls);
+                int s = RD.pts.empty() ? wmap::SurfAsphalt : (RD.a == int(ni) ? RD.pts.front().surface : RD.pts.back().surface);
+                if (s == wmap::SurfAsphalt || (s == wmap::SurfCobble && domSurf != wmap::SurfAsphalt)) domSurf = s;
+                else if (s == wmap::SurfGravel && domSurf == wmap::SurfDirt) domSurf = s;
+            }
+            const float rHub = maxHW + 1.35f;
+            const float rOut = rHub + 2.8f;
+            const float cy = nd.y + 0.032f;
+            const Color hubCol = surfCol(domSurf, bestCls, true);
+            const int SEG = 20;
+            unsigned short cIdx = rb.add({nd.x, cy, nd.z}, {0, 1, 0}, {0.5f, 0.f}, hubCol);
+            unsigned short ring0 = (unsigned short)(rb.v.size() / 3);
+            for (int s = 0; s < SEG; ++s) {
+                float ang = 6.2831853f * s / SEG;
+                float ca = std::cos(ang), sa = std::sin(ang);
+                float hx = nd.x + ca * rHub, hz = nd.z + sa * rHub;
+                float ox = nd.x + ca * rOut, oz = nd.z + sa * rOut;
+                float oy = ground(ox, oz) + 0.02f;
+                rb.add({hx, cy - 0.004f, hz}, {0, 1, 0}, {0.5f, 0.f}, hubCol);
+                rb.add({ox, std::min(cy - 0.05f, oy), oz}, {0, 1, 0}, {1.42f, 0.f}, hubCol);
+            }
+            for (int s = 0; s < SEG; ++s) {
+                unsigned short i0 = ring0 + 2 * s;
+                unsigned short i1 = ring0 + 2 * ((s + 1) % SEG);
+                rb.tri(cIdx, i1, i0);
+                rb.tri(i0, i1, i0 + 1);
+                rb.tri(i1, i1 + 1, i0 + 1);
+            }
+            // Simplified stop / give-way line across each paved approach branch just outside the apron
+            if (domSurf == wmap::SurfAsphalt) {
+                for (int r : nd.roads) {
+                    const auto& RD = WM->roads[r];
+                    if (RD.pts.size() < 3) continue;
+                    const bool fromA = RD.a == int(ni);
+                    const int srf = fromA ? RD.pts.front().surface : RD.pts.back().surface;
+                    if (srf != wmap::SurfAsphalt) continue;
+                    // Find point along the road at distance rHub + 1.1 m from the junction center
+                    float targetD = rHub + 1.1f, acc = 0.f;
+                    Vector3 bp{nd.x, cy, nd.z}, dir{0, 0, 1};
+                    bool found = false;
+                    for (size_t k = 1; k < RD.pts.size(); ++k) {
+                        size_t i0 = fromA ? k - 1 : RD.pts.size() - k;
+                        size_t i1 = fromA ? k : RD.pts.size() - 1 - k;
+                        float dl = std::hypot(RD.pts[i1].x - RD.pts[i0].x, RD.pts[i1].z - RD.pts[i0].z);
+                        if (acc + dl >= targetD && dl > 1e-3f) {
+                            float t = (targetD - acc) / dl;
+                            bp = {RD.pts[i0].x + (RD.pts[i1].x - RD.pts[i0].x) * t,
+                                  RD.pts[i0].y + (RD.pts[i1].y - RD.pts[i0].y) * t + 0.028f,
+                                  RD.pts[i0].z + (RD.pts[i1].z - RD.pts[i0].z) * t};
+                            dir = Vector3Normalize({RD.pts[i1].x - RD.pts[i0].x, 0.f, RD.pts[i1].z - RD.pts[i0].z});
+                            found = true;
+                            break;
+                        }
+                        acc += dl;
+                    }
+                    if (!found) continue;
+                    Vector3 rt{dir.z, 0.f, -dir.x};
+                    float bhw = wmap::roadHalfWidth(RD.cls) - 0.35f;
+                    // Minor branch gets a dashed give-way bar (-200), major branch gets a solid stop bar (-100)
+                    float markV = RD.cls > bestCls ? -200.f : -100.f;
+                    float barThick = 0.38f;
+                    Vector3 p00 = Vector3Add(bp, Vector3Add(Vector3Scale(rt, -bhw), Vector3Scale(dir, -barThick * 0.5f)));
+                    Vector3 p10 = Vector3Add(bp, Vector3Add(Vector3Scale(rt,  bhw), Vector3Scale(dir, -barThick * 0.5f)));
+                    Vector3 p11 = Vector3Add(bp, Vector3Add(Vector3Scale(rt,  bhw), Vector3Scale(dir,  barThick * 0.5f)));
+                    Vector3 p01 = Vector3Add(bp, Vector3Add(Vector3Scale(rt, -bhw), Vector3Scale(dir,  barThick * 0.5f)));
+                    unsigned short q0 = rb.add(p00, {0, 1, 0}, {0.f, markV}, hubCol);
+                    rb.add(p10, {0, 1, 0}, {1.f, markV}, hubCol);
+                    rb.add(p11, {0, 1, 0}, {1.f, markV}, hubCol);
+                    rb.add(p01, {0, 1, 0}, {0.f, markV}, hubCol);
+                    rb.tri(q0, q0 + 1, q0 + 2);
+                    rb.tri(q0, q0 + 2, q0 + 3);
+                }
             }
         }
     }
@@ -449,26 +630,52 @@ Renderer::ChunkData Renderer::buildChunk(const Job& j, int quality) {
                         pRock = pRock * (0.3f + 2.2f * q.rocks) + 0.04f * q.rocks * q.rocks;
                     }
                     float roll = hash2(i, k, 173);
-                    bool rock = roll < pRock, bush = !rock && roll < pRock + pBush;
-                    if (!rock && !bush) continue;
                     float y = sample(jx, jz);
-                    if (wetAt(jx, jz) > -0.6f || y > snow - 30.f) continue;
                     float sx = sample(jx + 2, jz) - sample(jx - 2, jz), sz = sample(jx, jz + 2) - sample(jx, jz - 2);
                     float slope = std::sqrt(sx * sx + sz * sz) / 4.f;
-                    if (slope > (rock ? 1.3f : 0.7f)) continue;
-                    if (roadAt(jx, jz) < hw + (rock ? 3.5f : 3.f)) continue;
+                    float rd = roadAt(jx, jz);
+                    // Rockside / road-cut talus boost: steep banks & rocky road cuts naturally shed stones
+                    float rockside = smooth(0.28f, 0.68f, slope) * (0.45f + 0.85f * (1.f - smooth(hw + 4.f, hw + 18.f, rd)));
+                    pRock += 0.18f * rockside * (0.45f + 0.85f * clump);
+                    bool rock = roll < pRock, bush = !rock && roll < pRock + pBush;
+                    if (!rock && !bush) continue;
+                    if (wetAt(jx, jz) > -0.6f || y > snow - 30.f) continue;
+                    if (slope > (rock ? 1.35f : 0.7f)) continue;
+                    if (rd < hw + (rock ? 2.4f : 3.f)) continue;
                     bool nearBridge = false;
                     for (const auto& br : bridges) nearBridge |= std::hypot(br.x - jx, br.z - jz) < br.span * 0.5f + 8.f;
                     if (nearBridge) continue;
                     float rot = hash2(i, k, 174) * 2 * PI_F;
                     if (rock) {
-                        // mostly small stones, the odd big boulder
+                        // mix of roadside stones, talus clusters and occasional big boulders
                         float u = hash2(i, k, 175);
-                        float sc = 0.35f + 2.4f * u * u * u + 0.6f * smooth(0.7f, 0.85f, rocky) * u;
+                        float sc = 0.28f + 2.2f * u * u * u + 0.55f * smooth(0.68f, 0.85f, rocky) * u;
+                        // smaller stones right beside the road verge, larger boulders further up the bank
+                        if (rd < hw + 5.5f) sc = std::min(sc, 0.85f);
                         int set = VEG_ROCK0 + int(hash2(i, k, 176) * trees::ROCKS) % trees::ROCKS;
-                        d.veg[set].push_back(MatrixMultiply(MatrixMultiply(MatrixScale(sc, sc * (0.75f + hash2(i, k, 177) * 0.5f), sc), MatrixRotateY(rot)),
-                                                            MatrixTranslate(jx, y - 0.12f * sc - slope * 0.3f * sc, jz)));
+                        // tilt gently into the hillside slope so rockside stones sit naturally on banks
+                        float tx = std::clamp(-sz * 0.14f, -0.35f, 0.35f), tz = std::clamp(sx * 0.14f, -0.35f, 0.35f);
+                        Matrix R = MatrixMultiply(MatrixRotateY(rot), MatrixRotateXYZ({tx, 0.f, tz}));
+                        Matrix S = MatrixScale(sc, sc * (0.72f + hash2(i, k, 177) * 0.52f), sc);
+                        d.veg[set].push_back(MatrixMultiply(MatrixMultiply(S, R),
+                                                            MatrixTranslate(jx, y - 0.14f * sc - slope * 0.35f * sc, jz)));
                         d.vegPos[set].push_back({jx, y, jz});
+                        // satellite cobbles/chips around larger boulders for natural rockside clusters
+                        if (sc > 0.75f && j.lod == 0) {
+                            int nSat = 1 + (hash2(i, k, 181) > 0.45f ? 1 : 0);
+                            for (int q = 0; q < nSat; ++q) {
+                                float ang = rot + 1.8f + q * 2.5f + hash2(i + q, k, 182) * 1.2f;
+                                float dist = sc * (0.95f + hash2(i, k + q, 183) * 0.85f);
+                                float qx = jx + std::cos(ang) * dist, qz = jz + std::sin(ang) * dist;
+                                if (roadAt(qx, qz) < hw + 2.2f || wetAt(qx, qz) > -0.5f) continue;
+                                float qy = sample(qx, qz);
+                                float qsc = sc * (0.22f + 0.25f * hash2(i + q, k + q, 184));
+                                int qset = VEG_ROCK0 + int(hash2(i + q, k, 185) * trees::ROCKS) % trees::ROCKS;
+                                Matrix qM = MatrixMultiply(MatrixScale(qsc, qsc * 0.75f, qsc), MatrixRotateY(ang));
+                                d.veg[qset].push_back(MatrixMultiply(qM, MatrixTranslate(qx, qy - 0.16f * qsc, qz)));
+                                d.vegPos[qset].push_back({qx, qy, qz});
+                            }
+                        }
                     } else {
                         float sc = 0.7f + hash2(i, k, 178) * 0.65f;
                         int set = VEG_BUSH0 + int(hash2(i, k, 179) * trees::BUSHES) % trees::BUSHES;
@@ -698,13 +905,14 @@ void Renderer::updateRoad(double riderDist) {
         MeshBuilder b;
         int end = C.loop() ? std::min(N, first + per) : std::min(N - 1, first + per);
         Vector3 cmin{1e9f, 1e9f, 1e9f}, cmax{-1e9f, -1e9f, -1e9f};
-        // six columns across: grass verge, gravel, asphalt edge | asphalt edge, gravel, grass verge.
-        // u runs 0..1 across the asphalt (7.2 m) and beyond it on the verges.
-        const float W = 2 * hw;
+        // six columns across: grass verge, gravel, road edge | road edge, gravel, grass verge.
+        // u runs 0..1 across the road surface (width varies by road class) and beyond on the verges.
         const float outerM = 3.0f, midM = 0.85f, edgeM = 0.25f;
-        const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
         for (int i = first; i <= end; ++i) {
             const auto& p = P[i % N];
+            const float phw = std::clamp(p.halfW, 1.8f, 4.5f);
+            const float W = 2.f * phw;
+            const float us[6] = {-outerM / W, -midM / W, -edgeM / W, 1 + edgeM / W, 1 + midM / W, 1 + outerM / W};
             Vector3 r = rightOf(p.heading);
             Vector3 f = Vector3Normalize({std::sin(p.heading), p.grade, std::cos(p.heading)});
             Vector3 c = toV(p.pos);
@@ -716,19 +924,26 @@ void Renderer::updateRoad(double riderDist) {
                 float off = (us[k] - 0.5f) * W;  // metres from the centre line (negative = left)
                 Vector3 q = Vector3Add(c, Vector3Scale(r, off));
                 float ao = std::fabs(off);
-                if (deck && ao > hw + edgeM + 0.01f) q.y = c.y - 0.03f;  // level across a bridge
-                else if (ao > hw + edgeM + 0.01f) {
+                if (deck && ao > phw + edgeM + 0.01f) q.y = c.y - 0.03f;  // level across a bridge
+                else if (ao > phw + edgeM + 0.01f) {
                     float ty = C.terrainHeight(q.x, q.z) + 0.035f;
-                    if (ao < hw + midM + 0.01f) q.y = std::min(c.y - 0.04f, std::max(ty, c.y - 0.12f));  // gravel just below the tar
+                    if (ao < phw + midM + 0.01f) q.y = std::min(c.y - 0.04f, std::max(ty, c.y - 0.12f));  // gravel just below the tar
                     else q.y = ty;
                 }
                 pts[k] = q;
             }
+            // Encode surface & road-paint weights into vertex color:
+            // r = gravel, g = dirt, b = cobble, a = paint weight (255 primary/endless, 140 secondary, 0 lane/unpaved)
+            unsigned char cr = p.surface == 2 ? 255 : 0;
+            unsigned char cg = p.surface == 3 ? 255 : 0;
+            unsigned char cb = p.surface == 1 ? 255 : 0;
+            unsigned char ca = p.surface == 0 ? (C.world() ? (p.cls == 0 ? 255 : (p.cls == 1 ? 140 : 0)) : 255) : 0;
+            Color scol{cr, cg, cb, ca};
             for (int k = 0; k < 6; ++k) {
                 Vector3 acrossV = Vector3Subtract(pts[std::min(5, k + 1)], pts[std::max(0, k - 1)]);
                 Vector3 nn = Vector3Normalize(Vector3CrossProduct(acrossV, f));
                 if (nn.y < 0) nn = Vector3Negate(nn);
-                b.add(pts[k], nn, {us[k], v});
+                b.add(pts[k], nn, {us[k], v}, scol);
             }
             cmin = Vector3Min(cmin, c); cmax = Vector3Max(cmax, c);
         }
@@ -742,7 +957,7 @@ void Renderer::updateRoad(double riderDist) {
         RoadChunk rc;
         rc.first = first;
         rc.version = courseVersion_;
-        rc.mesh = b.build();
+        rc.mesh = b.build(true);
         rc.center = Vector3Scale(Vector3Add(cmin, cmax), 0.5f);
         rc.radius = Vector3Distance(cmin, cmax) * 0.5f + hw + 4.f;
         road_.push_back(rc);
@@ -973,7 +1188,7 @@ bool Renderer::groundAt(float x, float z, float& y, float& rd, float* wet) const
 
 namespace {
 const float GRASS_RADIUS[3] = {28.f, 50.f, 72.f};
-const float GRASS_SPACING[3] = {1.2f, 0.9f, 0.72f};   // fewer, fuller clumps
+const float GRASS_SPACING[3] = {0.72f, 0.50f, 0.36f};   // lush density inside natural clumps
 constexpr float GT = 16.f;
 }  // namespace
 
@@ -1016,7 +1231,7 @@ void Renderer::updateGrass() {
     };
     int built = 0;
     for (auto& w : want) {
-        if (built >= 10) break;
+        if (built >= 16) break;
         float y0, rd0;
         if (!groundAt((w.tx + 0.5f) * GT, (w.tz + 0.5f) * GT, y0, rd0)) continue;
         GrassTile tile;
@@ -1039,15 +1254,23 @@ void Renderer::updateGrass() {
                 float r = hash2(i, k, 404);
                 if (WM && hash2(i, k, 413) > worldGrass(x, z)) continue;
                 if (forest > 0.56f && r < 0.55f) continue;                        // sparse under the trees
-                float meadow = vnoise(x * 0.012f, z * 0.012f, 409) * 0.7f + vnoise(x * 0.05f, z * 0.05f, 410) * 0.3f;
-                // grass grows in clumps and patches with bare ground between them
-                float clump = vnoise(x * 0.22f, z * 0.22f, 411) * 0.6f + vnoise(x * 0.7f, z * 0.7f, 412) * 0.4f;
-                if (clump < 0.33f + 0.12f * (1.f - meadow)) continue;
-                float verge = smooth(hw + 0.9f, hw + 3.5f, rd);                       // mown near the road
-                float hgt = (0.32f + 0.6f * meadow * meadow + 0.18f * r) * (0.45f + 0.55f * verge) * (0.75f + 0.5f * clump);
-                float wid = (1.0f + 0.7f * hash2(i, k, 405)) * (0.8f + hgt * 0.8f);
-                Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(wid, hgt, wid), MatrixRotateY(hash2(i, k, 406) * 6.283f)), MatrixTranslate(x, y - 0.02f, z));
-                bool flower = hash2(i, k, 407) < 0.05f * meadow * verge;
+                float meadow = vnoise(x * 0.014f, z * 0.014f, 409) * 0.65f + vnoise(x * 0.048f, z * 0.048f, 410) * 0.35f;
+                // Natural patchy spread (Zwift-style): lush organic clumps with open turf
+                // gaps between them, plus denser roadside verge tufts & wildflower pockets.
+                float drift = vnoise(x * 0.065f, z * 0.065f, 414);
+                float clump = vnoise(x * 0.19f, z * 0.19f, 411) * 0.62f + vnoise(x * 0.55f, z * 0.55f, 412) * 0.38f;
+                float nearRoad = 1.f - smooth(hw + 1.2f, hw + 5.5f, rd);
+                float cutoff = 0.36f + 0.16f * (1.f - drift) - 0.10f * nearRoad;
+                if (clump < cutoff) continue;
+                float patchCore = smooth(cutoff, cutoff + 0.24f, clump);
+                float verge = smooth(hw + 0.85f, hw + 3.2f, rd);
+                // ~50% smaller, delicate tufts; fuller at the core of each clump
+                float hgt = (0.20f + 0.32f * meadow * meadow + 0.12f * r) * (0.58f + 0.42f * verge) * (0.62f + 0.65f * patchCore);
+                float wid = (0.58f + 0.44f * hash2(i, k, 405)) * (0.72f + hgt * 0.90f);
+                Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(wid, hgt, wid), MatrixRotateY(hash2(i, k, 406) * 6.283f)), MatrixTranslate(x, y - 0.015f, z));
+                // Wildflowers gather in small natural pockets along verges and sunny meadows
+                float flwPatch = vnoise(x * 0.28f + 13.f, z * 0.28f - 7.f, 415);
+                bool flower = flwPatch > 0.58f && hash2(i, k, 407) < (0.06f + 0.12f * nearRoad) * meadow;
                 (flower ? tile.flowers : tile.grass).push_back(m);
             }
         grass_[{w.tx, w.tz}] = std::move(tile);

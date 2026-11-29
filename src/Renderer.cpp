@@ -228,6 +228,11 @@ bool Renderer::init(int quality) {
     roadMat_.maps[MATERIAL_MAP_ALBEDO].texture = tex_.asphalt;
     roadMat_.maps[MATERIAL_MAP_METALNESS].texture = tex_.gravel;
     roadMat_.maps[MATERIAL_MAP_NORMAL].texture = tex_.grass;
+    roadSh_.locs[SHADER_LOC_MAP_ROUGHNESS] = GetShaderLocation(roadSh_, "texAsphNorm");
+    roadSh_.locs[SHADER_LOC_MAP_OCCLUSION] = GetShaderLocation(roadSh_, "texAsphORM");
+    roadMat_.maps[MATERIAL_MAP_ROUGHNESS].texture = tex_.asphaltNormal;
+    roadMat_.maps[MATERIAL_MAP_OCCLUSION].texture = tex_.asphaltORM;
+    setI(roadSh_, "hasAsphPbr", tex_.asphaltPbr ? 1 : 0);
     // the terrain's eight textures ride on raylib's material slots (texMoor is bound by hand)
     for (auto [sh, mat] : {std::pair<Shader*, Material*>{&terrainSh_, &terrainMat_}, {&terrainCutSh_, &terrainCutMat_}, {&terrainFarSh_, &terrainFarMat_}}) {
         if (mat != &terrainMat_) *mat = makeMat(*sh);
@@ -312,6 +317,8 @@ void Renderer::buildMeshes() {
     for (int r = 0; r < trees::ROCKS; ++r) rocks_[r] = trees::buildRock(r);
     leafAtlas_ = trees::leafAtlas(quality_);
     foliageMat_.maps[MATERIAL_MAP_ALBEDO].texture = leafAtlas_;
+    foliageMat_.maps[MATERIAL_MAP_METALNESS].texture = tex_.granite;
+    foliageMat_.maps[MATERIAL_MAP_NORMAL].texture = tex_.rock;
     depthInstMat_.maps[MATERIAL_MAP_ALBEDO].texture = leafAtlas_;
     if (!std::getenv("CORERAY_NOIMP")) bakeImpostors();
     // grass tufts, cartoon style: a rounded clump of wide, pointed, curving blades (unit
@@ -578,14 +585,14 @@ void Renderer::computeLighting(const SceneState& s) {
     L_.fog /= viewScale_;   // further views see further
     L_.fogGrey = std::clamp(w.fog * 0.6f + overcast * 0.4f, 0.f, 0.9f);
     L_.clouds = std::clamp(0.2f + w.cloud * 0.8f, 0.f, 1.f);
-    L_.stars = L_.night * (1.f - smooth(0.4f, 0.85f, w.cloud)) * (1.f - w.fog);
+    L_.stars = L_.night * (vol ? 1.f : 1.f - smooth(0.4f, 0.85f, w.cloud)) * (1.f - w.fog);
     L_.sunVisible = (1.f - smooth(0.55f, 0.95f, w.cloud)) * smooth(-2.f, 2.f, k.sunElevation);
 
-    // the directional light: sun by day, moon by night
+    // the directional light: sun by day, moon by night (preserving true azimuth even near the horizon)
     Vector3 sd = k.sunDir;
     if (sd.y < 0.06f) { sd.y = 0.06f; sd = Vector3Normalize(sd); }
-    Vector3 md = k.moonElevation > 3 ? k.moonDir : Vector3Normalize({0.3f, 0.8f, 0.2f});
-    if (md.y < 0.08f) { md.y = 0.08f; md = Vector3Normalize(md); }
+    Vector3 md = k.moonElevation > -2.f ? k.moonDir : Vector3Normalize({0.3f, 0.8f, 0.2f});
+    if (md.y < 0.06f) { md.y = 0.06f; md = Vector3Normalize(md); }
     float moonAmt = smooth(-1.f, -7.f, k.sunElevation);
     float moonLight = (k.moonElevation > 0 ? 0.25f + 0.75f * k.moonIllum : 0.15f) * (1.f - 0.8f * w.cloud);
     Vector3 moonCol = Vector3Scale({0.10f, 0.13f, 0.22f}, moonLight);
@@ -1100,13 +1107,17 @@ void Renderer::postProcess(const SceneState& s) {
     blurPass(qA_, qB_, {qw * 2, 0});
     blurPass(qB_, qA_, {0, qh * 2});
 
-    Vector3 sunWorld = Vector3Add(cam_.position, Vector3Scale(L_.sunDir, 3000.f));
+    // Crepuscular light shafts originate from the sun by day or the moon by night
+    bool moonShafts = L_.night > 0.45f && L_.moonDir.y > -0.04f;
+    Vector3 shaftDir = moonShafts ? L_.moonDir : L_.sunDir;
+    Vector3 sunWorld = Vector3Add(cam_.position, Vector3Scale(shaftDir, 3000.f));
     Vector2 sp = GetWorldToScreenEx(sunWorld, cam_, rtW_, rtH_);
     Vector3 camF = Vector3Normalize(Vector3Subtract(cam_.target, cam_.position));
-    float facing = Vector3DotProduct(camF, L_.sunDir);
+    float facing = Vector3DotProduct(camF, shaftDir);
     Vector2 suv{sp.x / rtW_, 1.f - sp.y / rtH_};
     float onScreen = 1.f - smooth(0.6f, 1.1f, std::max(std::fabs(suv.x - 0.5f), std::fabs(suv.y - 0.5f)) * 2.f * 0.5f + 0.25f);
-    float sunVis = facing > 0 ? smooth(0.0f, 0.5f, facing) * onScreen * L_.sunVisible : 0.f;
+    float bodyVis = moonShafts ? (smooth(-0.04f, 0.08f, L_.moonDir.y) * (0.35f + 0.65f * L_.moonIllum) * (1.f - smooth(0.65f, 0.98f, s.wx.cloud)) * 0.65f) : L_.sunVisible;
+    float sunVis = facing > 0 ? smooth(0.0f, 0.5f, facing) * onScreen * bodyVis : 0.f;
 
     BeginTextureMode(ldr_);
     BeginShaderMode(compositeSh_);

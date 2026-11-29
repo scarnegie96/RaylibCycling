@@ -214,7 +214,7 @@ void App::drawRideHud() {
     // ---- top-left: effort
     float effortRight = pad, effortBottom = pad;
     {
-        double p3 = e.power3s();
+        double p3 = e.displayPower3s();
         std::string pw = std::to_string(int(std::lround(p3)));
         float pwW = measure(pw, F::Big, 54).x;
         std::string tgt;
@@ -299,7 +299,7 @@ void App::drawRideHud() {
         std::vector<Cell> tot = {{"DISTANCE", fmt("%.1f", e.distance() / (metric ? 1000.0 : 1609.344)), metric ? "km" : "mi"},
                                  {"CLIMBED", fmt("%.0f", metric ? e.gain() : e.gain() * 3.28084), metric ? "m" : "ft"},
                                  {"AVG POWER", fmt("%.0f", avgP), "W"},
-                                 {"AVG W/KG", fmt("%.1f", avgP / std::max(30.0, prof_.weightKg)), ""},
+                                 {"AVG W/KG", fmt("%.1f", e.displayAvgWkg()), ""},
                                  {"CALORIES", fmt("%.0f", e.calories()), "kcal"}};   // work / gross efficiency (Profile)
         std::string sub = fmt(metric ? "Elevation %.0f m" : "Elevation %.0f ft", metric ? e.ele() : e.ele() * 3.28084);
         if (!endlessRide_ && !e.endless()) {
@@ -632,7 +632,7 @@ void App::drawDashboard2d() {
     textRight(ml, W - pad, 20, F::Body, e.mode() == ControlMode::Erg ? ACCENT : TEXT);
     // metric row
     struct M { const char* l; std::string v; const char* u; Color c; };
-    double p3 = e.power3s();
+    double p3 = e.displayPower3s();
     std::vector<M> ms = {
         {"POWER 3s", std::to_string(int(std::lround(p3))), "W", powerZoneColor(p3, prof_.ftp)},
         {"HEART RATE", e.heartRate() ? std::to_string(int(*e.heartRate())) : "--", "bpm", hrZoneColor(e.hrZone(), int(prof_.hrZones().size()))},

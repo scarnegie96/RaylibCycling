@@ -35,10 +35,30 @@ namespace wmap {
 enum Biome : int { Meadow, Forest, Boreal, Alpine, Steppe, Savanna, Scrub, Dunes, Badlands, Wetland, BIOMES };
 const char* biomeName(int b);
 
+enum RoadClass : int { RoadPrimary = 0, RoadSecondary = 1, RoadLane = 2, RoadGravel = 3, ROAD_CLASSES = 4 };
+const char* roadClassName(int c);
+float roadHalfWidth(int cls);
+
+enum RoadSurface : uint8_t { SurfAsphalt = 0, SurfCobble = 1, SurfGravel = 2, SurfDirt = 3, ROAD_SURFACES = 4 };
+const char* roadSurfaceName(int s);
+
+enum NodeType : uint8_t {
+    NodeJunction = 0,
+    NodeTown,
+    NodeVillage,
+    NodeHamlet,
+    NodeViewpoint,
+    NodePass,
+    NodeLandmark,
+    NodeCrossing,
+    NODE_TYPES
+};
+const char* nodeTypeName(int t);
+
 struct Params {
     uint32_t seed = 1;
-    float size = 20480.f;      // metres, square, centred on the origin
-    float cell = 20.f;         // grid spacing (m)
+    float size = 10240.f;      // metres, square, centred on the origin
+    float cell = 0.f;          // grid spacing (m); 0 picks it from the size (5 km: 5 m, 10 km: 10 m)
     float erosion = 1.f;       // droplet budget scale (0 = none)
     bool roads = true;
     float aridity = 0.f;       // -1 wetter .. +1 drier than the seed's own climate
@@ -59,7 +79,13 @@ struct Lake {
     bool pond = false;         // marsh pool
 };
 struct Town { float x = 0, z = 0, y = 0; int rank = 1; std::string name; };
-struct RoadPt { float x, z, y; uint8_t kind = 0; };   // kind: 0 on the land, 1 tunnel, 2 bridge
+struct Poi {
+    float x = 0, z = 0, y = 0;
+    NodeType type = NodeLandmark;
+    int node = -1;
+    std::string name;
+};
+struct RoadPt { float x, z, y; uint8_t kind = 0; uint8_t cls = RoadSecondary; uint8_t surface = SurfAsphalt; };   // kind: 0 land, 1 tunnel, 2 bridge
 struct Bridge {
     float x, z, roadY, level, span, width, hx, hz;
     int road = -1, i0 = 0, i1 = 0;   // the stretch of road it carries (points i0..i1)
@@ -67,12 +93,18 @@ struct Bridge {
 struct Tunnel { int road = -1, i0 = 0, i1 = 0; };
 struct Road {
     std::vector<RoadPt> pts;
-    int cls = 1;               // 0 main, 1 minor
+    int cls = RoadSecondary;   // RoadClass: 0 primary, 1 secondary, 2 lane, 3 gravel
     int a = -1, b = -1;        // graph nodes at the ends
     float length = 0;
     std::vector<std::pair<float, float>> cross;   // generation only: river crossings (distance along, half width)
 };
-struct Node { float x = 0, z = 0, y = 0; std::vector<int> roads; int town = -1; };
+struct Node {
+    float x = 0, z = 0, y = 0;
+    std::vector<int> roads;
+    int town = -1;
+    NodeType type = NodeJunction;
+    int poi = -1;
+};
 
 struct Sample {
     float h = 0;
@@ -85,13 +117,15 @@ struct Sample {
     float road = 1e4f, roadY = 0;  // nearest road of the network (not counting tunnels)
     float tunnel = 1e4f;           // nearest tunnel centreline
     int roadCls = -1;
+    uint8_t roadSurface = SurfAsphalt;
+    float roadHalfW = 3.6f;
     float moist = 0.5f;        // soil moisture (0 dry .. 1 wet)
     float sand = 0;            // loose sand at the surface (dunes, washes, playas)
     float temp = 10;           // mean annual temperature (C)
     float w[BIOMES] = {};      // biome weights (sum 1)
 };
 
-struct GenStats { double ms[10] = {}; int droplets = 0, rivers = 0, lakes = 0, playas = 0, towns = 0, roads = 0, bridges = 0, tunnels = 0; float roadKm = 0, tunnelKm = 0; };
+struct GenStats { double ms[10] = {}; int droplets = 0, rivers = 0, lakes = 0, playas = 0, towns = 0, pois = 0, roads = 0, bridges = 0, tunnels = 0; float roadKm = 0, tunnelKm = 0; };
 
 class Map {
 public:
@@ -116,6 +150,7 @@ public:
     std::vector<River> rivers;
     std::vector<Lake> lakes;
     std::vector<Town> towns;
+    std::vector<Poi> pois;
     std::vector<Road> roads;
     std::vector<Node> nodes;
     std::vector<Bridge> bridges;
@@ -147,6 +182,6 @@ using Progress = std::function<void(const char* stage, float frac)>;
 std::shared_ptr<Map> generate(const Params& p, const Progress& progress = {});
 
 // version of the generator (cache files carry it)
-constexpr int VERSION = 8;
+constexpr int VERSION = 16;
 
 }  // namespace wmap

@@ -19,7 +19,7 @@ struct Built {
 };
 
 constexpr int BUSHES = 3;
-constexpr int ROCKS = 4;
+constexpr int ROCKS = 6;
 
 // Trees and bushes are grown at start-up with a port of ez-tree (EzTree.h) from its presets;
 // each session draws fresh seeds, so the variants differ from launch to launch.

@@ -267,9 +267,16 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tScene, float jitter, out float avgT) {
         if (t > t1) break;
     }
     avgT = wsum > 1e-4 ? tsum / wsum : t1;
-    // aerial perspective: far clouds dissolve into the horizon haze
+    // Clamp near-opaque cloud transmittance cleanly to 0 so bright HDR moon/stars never bleed through.
+    float cloudT = T < 0.025 ? 0.0 : smoothstep(0.025, 0.06, T) * T;
+    // Aerial perspective dissolves cloud scatter gently into horizon haze near the horizon,
+    // without making opaque clouds transparent to the moon and stars above the horizon.
     float fade = exp(-avgT * hazeDensity * 0.22);
-    return vec4(scat * fade, 1.0 - fade * (1.0 - T));
+    float horizFade = mix(fade, 1.0, smoothstep(0.02, 0.14, rd.y));
+    vec3 hazeSky = mix(skyHorizon, skyZenith, clamp(rd.y * 1.6, 0.0, 1.0));
+    vec3 outScat = mix(hazeSky * (1.0 - cloudT), scat, fade);
+    float outT = mix(1.0, cloudT, horizFade);
+    return vec4(outScat * horizFade, outT);
 }
 
 // ------------------------------------------------------------ fog, lights, rain

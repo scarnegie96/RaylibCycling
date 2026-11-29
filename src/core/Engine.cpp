@@ -434,6 +434,25 @@ std::optional<TrainerCommand> RideEngine::tick(double dt, const TrainerInput& in
     // the ride clock starts on the first pedal stroke
     bool rolling = activeS_ > 0 || power_ > 0;
     if (!paused_ && !finished_ && dt > 0 && rolling) stepRide(dt);
+    // Display latches: 3-second rolling power updated once per second; average W/kg updated every 15 seconds.
+    if (dt > 0) {
+        dispPowerTimer_ += dt;
+        if (dispPowerTimer_ >= 1.0) {
+            dispPowerTimer_ = std::fmod(dispPowerTimer_, 1.0);
+            dispPower3s_ = power3s();
+        }
+        if (!paused_ && !finished_ && activeS_ > 0) {
+            if (!dispWkgInit_) {
+                dispWkgInit_ = true;
+                dispAvgWkg_ = avgPower() / std::max(30.0, profile_.weightKg);
+            }
+            dispWkgTimer_ += dt;
+            if (dispWkgTimer_ >= 15.0) {
+                dispWkgTimer_ = std::fmod(dispWkgTimer_, 15.0);
+                dispAvgWkg_ = avgPower() / std::max(30.0, profile_.weightKg);
+            }
+        }
+    }
     return control(dt);
 }
 

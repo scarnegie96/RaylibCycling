@@ -101,7 +101,23 @@ int main(int argc, char** argv) {
     float hmin = 1e9f, hmax = -1e9f;
     for (float v : M->h) { hmin = std::min(hmin, v); hmax = std::max(hmax, v); }
     std::printf("  height %.0f .. %.0f m\n", hmin, hmax);
-    for (const Town& t : M->towns) std::printf("  %s %-18s (%6.0f, %6.0f) %4.0f m\n", t.rank == 2 ? "town   " : "village", t.name.c_str(), t.x, t.z, t.y);
+    for (const Town& t : M->towns) std::printf("  %-9s %-18s (%6.0f, %6.0f) %4.0f m\n", t.rank == 2 ? "town" : "village", t.name.c_str(), t.x, t.z, t.y);
+    int poiCnt[NODE_TYPES] = {};
+    for (const Poi& p : M->pois) poiCnt[p.type]++;
+    std::printf("  pois (%zu): hamlet %d, pass %d, viewpoint %d, landmark %d, crossing %d\n", M->pois.size(),
+                poiCnt[NodeHamlet], poiCnt[NodePass], poiCnt[NodeViewpoint], poiCnt[NodeLandmark], poiCnt[NodeCrossing]);
+    float clsKm[ROAD_CLASSES] = {}, surfKm[ROAD_SURFACES] = {};
+    for (const Road& r : M->roads) {
+        clsKm[std::clamp(r.cls, 0, ROAD_CLASSES - 1)] += r.length / 1000.f;
+        for (size_t j = 1; j < r.pts.size(); ++j) {
+            float ds = std::hypot(r.pts[j].x - r.pts[j - 1].x, r.pts[j].z - r.pts[j - 1].z) / 1000.f;
+            surfKm[std::min<int>(r.pts[j].surface, ROAD_SURFACES - 1)] += ds;
+        }
+    }
+    std::printf("  road classes: primary %.1f km, secondary %.1f km, lane %.1f km, gravel %.1f km\n",
+                clsKm[RoadPrimary], clsKm[RoadSecondary], clsKm[RoadLane], clsKm[RoadGravel]);
+    std::printf("  surfaces: asphalt %.1f km, cobble %.1f km, gravel %.1f km, dirt %.1f km\n",
+                surfKm[SurfAsphalt], surfKm[SurfCobble], surfKm[SurfGravel], surfKm[SurfDirt]);
 
     // the in-ride minimap's topographic image (MiniMapBake.cpp), then stop
     if (!minimap.empty()) {
@@ -154,8 +170,16 @@ int main(int argc, char** argv) {
             if (s.sediment > 0.5f) { tr = tr * 0.6f + 230 * 0.4f; tg = tg * 0.6f + 220 * 0.4f; tb = tb * 0.6f + 200 * 0.4f; }
             tr *= sh; tg *= sh; tb *= sh;
             if (s.water > s.h) { float d = std::min(1.f, (s.water - s.h) / 4.f); tr = 70 - 30 * d; tg = 120 - 30 * d; tb = 190 - 20 * d; }
-            if (s.road < 3.6f) { tr = tg = tb = s.roadCls == 0 ? 40.f : 70.f; }
-            else if (s.road < 5.f) { tr = tg = tb = 235.f; }
+            if (s.road < s.roadHalfW) {
+                if (s.roadSurface == SurfCobble) { tr = 158; tg = 132; tb = 112; }
+                else if (s.roadSurface == SurfGravel) { tr = 178; tg = 154; tb = 112; }
+                else if (s.roadSurface == SurfDirt) { tr = 138; tg = 98; tb = 62; }
+                else if (s.roadCls == RoadPrimary) { tr = 28; tg = 28; tb = 34; }
+                else if (s.roadCls == RoadSecondary) { tr = 58; tg = 60; tb = 68; }
+                else { tr = 96; tg = 94; tb = 88; }
+            } else if (s.road < s.roadHalfW + 1.4f) {
+                tr = tg = tb = s.roadSurface >= SurfGravel ? 205.f : 235.f;
+            }
             terrain.set(x, y, tr, tg, tb);
             // hydrology: discharge on a grey relief
             float gq = 70 + 90 * sh;
@@ -171,7 +195,22 @@ int main(int argc, char** argv) {
             float band = std::fmod(std::fabs(s.temp), 2.f) < 0.12f ? 0.65f : 1.f;
             clim.set(x, y, (200 - 160 * pw) * sh * band, (160 - 40 * pw + 40 * pw) * sh * band, (90 + 150 * pw) * sh * band);
         }
-    // towns
+    // towns & POIs (color-coded debug overlay)
+    for (const Poi& p : M->pois) {
+        int px = int((p.x - vx0) / res), py = int((p.z - vz0) / res);
+        int r = 3;
+        float cr = 240, cg = 220, cb = 60;
+        switch (p.type) {
+            case NodeHamlet:    cr = 255; cg = 155; cb = 90;  break;   // orange
+            case NodePass:      cr = 60;  cg = 225; cb = 245; break;   // cyan
+            case NodeViewpoint: cr = 255; cg = 235; cb = 50;  break;   // yellow
+            case NodeLandmark:  cr = 220; cg = 85;  cb = 240; break;   // magenta
+            case NodeCrossing:  cr = 55;  cg = 215; cb = 145; break;   // teal
+            default: break;
+        }
+        terrain.dot(px, py, r + 1, 20, 20, 20);
+        terrain.dot(px, py, r, cr, cg, cb);
+    }
     for (const Town& t : M->towns) {
         int px = int((t.x - vx0) / res), py = int((t.z - vz0) / res);
         int r = t.rank == 2 ? 6 : 4;

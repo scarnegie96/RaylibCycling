@@ -22,7 +22,28 @@ namespace {
 const int NB = 32;
 const int MX[NB] = {1, 0, -1, 0, 1, -1, 1, -1, 2, 1, -1, -2, -2, -1, 1, 2, 3, 1, -1, -3, -3, -1, 1, 3, 3, 2, -2, -3, -3, -2, 2, 3};
 const int MZ[NB] = {0, 1, 0, -1, 1, 1, -1, -1, 1, 2, 2, 1, -1, -2, -2, -1, 1, 3, 3, 1, -1, -3, -3, -1, 2, 3, 3, 2, -2, -3, -3, -2};
+const int DX8[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+const int DZ8[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 constexpr float HW = 3.6f;   // road half width (matches Course::roadHalfWidth)
+
+struct RoadProfile {
+    float gs, gmax, gc;        // soft grade, router max grade, final profile grade cap
+    float turnW, hairpinW;     // bend and hairpin penalties
+    float climbW;              // per-metre climb cost
+    float bridgeBase, bridgePerM;
+    float biomeMul;            // rough-biome penalty scale
+    float scenicW;             // cost discount along scenic corridors (0..0.25)
+};
+static const RoadProfile PROF[ROAD_CLASSES] = {
+    // Primary: direct, manageable grades, smooth curves, prefers bridges
+    {0.050f, 0.088f, 0.105f, 95.f, 280.f, 5.5f, 120.f, 12.f, 1.00f, 0.00f},
+    // Secondary: balanced cycling road connecting villages, passes, crossings
+    {0.068f, 0.112f, 0.130f, 65.f, 190.f, 3.8f, 155.f, 14.f, 0.85f, 0.04f},
+    // Lane: country lane to hamlets & lakeshore landmarks
+    {0.082f, 0.132f, 0.148f, 45.f, 130.f, 2.8f, 240.f, 18.f, 0.65f, 0.08f},
+    // Gravel: rugged trails to viewpoints, passes & remote landmarks
+    {0.095f, 0.148f, 0.155f, 32.f, 95.f,  2.0f, 340.f, 22.f, 0.40f, 0.10f},
+};
 
 std::string placeName(std::mt19937& r, int rank) {
     static const char* A[] = {"Ash", "Bram", "Cal", "Dun", "Eld", "Fen", "Gil", "Hart", "Ivy", "Kel", "Lang", "Mar", "Nor", "Oak", "Pen",
@@ -34,6 +55,107 @@ std::string placeName(std::mt19937& r, int rank) {
     return s;
 }
 
+std::string poiName(std::mt19937& r, NodeType type, int subtype = 0) {
+    static const char* P[] = {"Alder", "Black", "Cairn", "Crow", "Deer", "Eagle", "Fern", "Gorse", "Hawk", "Heather",
+                              "Iron", "Kestrel", "Lark", "Moss", "Pine", "Raven", "Rowan", "Silver", "Slate", "Stag", "Windy", "Wren"};
+    const char* pre = P[r() % (sizeof(P) / sizeof(*P))];
+    switch (type) {
+        case NodeHamlet: {
+            static const char* S[] = {" Croft", " End", " Green", " Farm", " Fold", " Stead", " Cot"};
+            return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+        }
+        case NodePass: {
+            static const char* S[] = {" Pass", " Col", " Saddle", " Gap", " Notch"};
+            return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+        }
+        case NodeViewpoint: {
+            static const char* S[] = {" Overlook", " Crag", " Point", " Tor", " Crest", " Lookout"};
+            return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+        }
+        case NodeCrossing: {
+            static const char* S[] = {" Bridge", " Ford", " Crossing", " Weir"};
+            return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+        }
+        case NodeLandmark: {
+            if (subtype == 0) {
+                static const char* S[] = {" Cove", " Mere", " Waters", " Landing", " Tarn"};
+                return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+            }
+            if (subtype == 1) {
+                static const char* S[] = {" Falls", " Gorge", " Cascades", " Rapids"};
+                return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+            }
+            static const char* S[] = {" Abbey", " Ruin", " Stones", " Tower", " Cairn"};
+            return std::string(pre) + S[r() % (sizeof(S) / sizeof(*S))];
+        }
+        default: return pre;
+    }
+}
+
+// Bowyer-Watson 2D Delaunay triangulation returning unique edges (a < b)
+std::vector<std::pair<int, int>> delaunayEdges(const std::vector<std::pair<float, float>>& pts) {
+    const int N = int(pts.size());
+    if (N < 2) return {};
+    if (N == 2) return {{0, 1}};
+    double minX = 1e30, maxX = -1e30, minZ = 1e30, maxZ = -1e30;
+    for (auto [x, z] : pts) {
+        minX = std::min(minX, double(x)); maxX = std::max(maxX, double(x));
+        minZ = std::min(minZ, double(z)); maxZ = std::max(maxZ, double(z));
+    }
+    double dmax = std::max(1.0, std::max(maxX - minX, maxZ - minZ));
+    double midX = 0.5 * (minX + maxX), midZ = 0.5 * (minZ + maxZ);
+    std::vector<std::pair<double, double>> P;
+    P.reserve(N + 3);
+    for (auto [x, z] : pts) P.push_back({x, z});
+    // super-triangle
+    P.push_back({midX - 20.0 * dmax, midZ - dmax});
+    P.push_back({midX, midZ + 20.0 * dmax});
+    P.push_back({midX + 20.0 * dmax, midZ - dmax});
+    struct Tri { int a, b, c; };
+    std::vector<Tri> tris{{N, N + 1, N + 2}};
+    auto inCircum = [&](const Tri& t, double px, double pz) {
+        double ax = P[t.a].first, az = P[t.a].second;
+        double bx = P[t.b].first, bz = P[t.b].second;
+        double cx = P[t.c].first, cz = P[t.c].second;
+        double d = 2.0 * (ax * (bz - cz) + bx * (cz - az) + cx * (az - bz));
+        if (std::fabs(d) < 1e-12) return false;
+        double a2 = ax * ax + az * az, b2 = bx * bx + bz * bz, c2 = cx * cx + cz * cz;
+        double ux = (a2 * (bz - cz) + b2 * (cz - az) + c2 * (az - bz)) / d;
+        double uz = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+        double r2 = (ax - ux) * (ax - ux) + (az - uz) * (az - uz);
+        double d2 = (px - ux) * (px - ux) + (pz - uz) * (pz - uz);
+        return d2 <= r2 + 1e-6;
+    };
+    for (int i = 0; i < N; ++i) {
+        double px = P[i].first, pz = P[i].second;
+        std::vector<Tri> bad, keep;
+        for (const Tri& t : tris) {
+            if (inCircum(t, px, pz)) bad.push_back(t);
+            else keep.push_back(t);
+        }
+        std::map<std::pair<int, int>, int> edgeCnt;
+        auto addE = [&](int u, int v) {
+            if (u > v) std::swap(u, v);
+            edgeCnt[{u, v}]++;
+        };
+        for (const Tri& t : bad) { addE(t.a, t.b); addE(t.b, t.c); addE(t.c, t.a); }
+        for (const auto& [e, cnt] : edgeCnt)
+            if (cnt == 1) keep.push_back({e.first, e.second, i});
+        tris.swap(keep);
+    }
+    std::set<std::pair<int, int>> out;
+    for (const Tri& t : tris) {
+        if (t.a >= N || t.b >= N || t.c >= N) continue;
+        int v[3] = {t.a, t.b, t.c};
+        for (int q = 0; q < 3; ++q) {
+            int a = v[q], b = v[(q + 1) % 3];
+            if (a > b) std::swap(a, b);
+            out.insert({a, b});
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
 struct Router {
     Map& M;
     int n;
@@ -43,6 +165,7 @@ struct Router {
     std::vector<float> riverW;      // channel width under the cell (0 = none)
     std::vector<float> rdx, rdz;    // river direction
     std::vector<float> biomeCost;   // dunes, marsh, ...
+    std::vector<float> scenic;      // scenic appeal 0..1 (rivers, lakeshores, ridges)
     std::vector<int> roadOf;        // cell -> road id
     explicit Router(Map& m) : M(m), n(m.n), cell(m.cell) {}
     size_t id(int i, int k) const { return size_t(k) * n + i; }
@@ -52,7 +175,8 @@ struct Router {
     void prepare() {
         const size_t NN = size_t(n) * n;
         hs = M.h;
-        for (int pass = 0; pass < 2; ++pass) {
+        const int blurPasses = std::max(2, int(std::lround(40.f / cell)));
+        for (int pass = 0; pass < blurPasses; ++pass) {
             std::vector<float> s(hs);
             parallelFor(n - 2, [&](int kk) {
                 int k = kk + 1;
@@ -91,11 +215,32 @@ struct Router {
             }
         }
         biomeCost.assign(NN, 1.f);
+        scenic.assign(NN, 0.f);
+        // distance to water (lakes or significant rivers) for scenic corridors
+        std::vector<float> dwScenic(NN, 1e9f);
+        for (size_t c = 0; c < NN; ++c)
+            if (lake[c] || riverW[c] > 2.f) dwScenic[c] = 0.f;
+        for (int k = 0; k < n; ++k)
+            for (int i = 0; i < n; ++i) {
+                float& v = dwScenic[id(i, k)];
+                if (i > 0) v = std::min(v, dwScenic[id(i - 1, k)] + cell);
+                if (k > 0) v = std::min(v, dwScenic[id(i, k - 1)] + cell);
+            }
+        for (int k = n - 1; k >= 0; --k)
+            for (int i = n - 1; i >= 0; --i) {
+                float& v = dwScenic[id(i, k)];
+                if (i < n - 1) v = std::min(v, dwScenic[id(i + 1, k)] + cell);
+                if (k < n - 1) v = std::min(v, dwScenic[id(i, k + 1)] + cell);
+            }
         parallelFor(n, [&](int k) {
             for (int i = 0; i < n; ++i) {
+                size_t c = id(i, k);
                 float w[BIOMES];
                 M.biomeAt(X(i), Z(k), w);
-                biomeCost[id(i, k)] = 1.f + 3.5f * w[Dunes] + 2.5f * w[Wetland] + 0.4f * w[Badlands] + (M.wash[id(i, k)] ? 0.6f : 0.f);
+                biomeCost[c] = 1.f + 3.5f * w[Dunes] + 2.5f * w[Wetland] + 0.4f * w[Badlands] + (M.wash[c] ? 0.6f : 0.f);
+                float nearWater = std::exp(-((dwScenic[c] - 55.f) * (dwScenic[c] - 55.f)) / (2.f * 90.f * 90.f)) * sstep(12.f, 35.f, dwScenic[c]);
+                float alpineForest = 0.35f * w[Forest] + 0.45f * w[Alpine] + 0.25f * w[Meadow];
+                scenic[c] = std::clamp(0.65f * nearWater + alpineForest, 0.f, 1.f);
             }
         });
         roadOf.assign(NN, -1);
@@ -103,12 +248,13 @@ struct Router {
 
     // A* between two cells; returns cells (start..end) or empty
     std::vector<int> route(int s, int t, int cls, float relax = 1.f, const std::vector<uint8_t>* avoid = nullptr, float reuseFac = 0.3f) {
-        const float gs = cls == 0 ? 0.05f : 0.07f, gmax = cls == 0 ? 0.09f : 0.115f;   // (slack under the profile caps for the land's steps)
+        const RoadProfile& P = PROF[std::clamp(cls, 0, ROAD_CLASSES - 1)];
+        const float gs = P.gs, gmax = P.gmax;   // (slack under the profile caps for the land's steps)
         int si = s % n, sk = s / n, ti = t % n, tk = t / n;
         float dist = std::hypot(float(si - ti), float(sk - tk));
         // room to wind up and down: big climbs need a longer road than the straight line
         float dh = std::fabs(hs[s] - hs[t]);
-        int margin = int(std::max({70.f, dist * 0.55f, dh / (cls == 0 ? 0.08f : 0.11f) / cell * 0.35f}) * relax);
+        int margin = int(std::max({70.f, dist * 0.55f, dh / std::max(0.06f, gmax) / cell * 0.35f}) * relax);
         int i0 = std::max(1, std::min(si, ti) - margin), i1 = std::min(n - 2, std::max(si, ti) + margin);
         int k0 = std::max(1, std::min(sk, tk) - margin), k1 = std::min(n - 2, std::max(sk, tk) + margin);
         int W = i1 - i0 + 1, H = k1 - k0 + 1;
@@ -172,11 +318,12 @@ struct Router {
                     }
                 }
                 // steeper than a road can ride: it has to go through (a cutting, then a tunnel),
-                // which costs - so the router prefers to wind up with hairpins, but will tunnel
-                // through a ridge when going round is much longer
-                float fac = 1.f + 1.5f * (std::min(gr, gmax) / gs) * (std::min(gr, gmax) / gs);
-                if (gr > gmax) fac += 70.f + 60.f * std::min(gr - gmax, 0.5f);
-                fac *= 0.5f * (biomeCost[c] + biomeCost[nc]);
+                // which costs heavily - so the router prefers to snake up hillsides in clean
+                // switchbacks, only tunneling through a ridge when going round is much longer
+                float fac = 1.f + 1.4f * (std::min(gr, gmax) / gs) * (std::min(gr, gmax) / gs);
+                if (gr > gmax) fac += 120.f + 85.f * std::min(gr - gmax, 0.5f);
+                float bc = 1.f + P.biomeMul * (0.5f * (biomeCost[c] + biomeCost[nc]) - 1.f);
+                fac *= bc * (1.f - P.scenicW * scenic[nc]);
                 bool reuse = roadOf[nc] >= 0 && roadOf[c] >= 0;
                 if (reuse) fac *= reuseFac;
                 float cost = len * fac;
@@ -184,27 +331,31 @@ struct Router {
                 float rw = riverW[nc];
                 for (int q = 0; q < nm; ++q) rw = std::max(rw, riverW[mids[q]]);
                 if (rw > 0 && !reuse && riverW[c] <= 0) {
-                    if (rw > 45.f) continue;
+                    if (rw > 65.f) continue;
                     size_t rc = nc;
                     for (int q = 0; q < nm; ++q) if (riverW[mids[q]] > 0) { rc = mids[q]; break; }
                     float mxn = MX[d] / dl[d], mzn = MZ[d] / dl[d];
                     float along = std::fabs(mxn * rdx[rc] + mzn * rdz[rc]);
-                    cost += 140.f + 14.f * rw + 600.f * along * along;
+                    cost += P.bridgeBase + P.bridgePerM * rw + 600.f * along * along;
                 }
                 if (riverW[c] > 0 && riverW[nc] > 0 && !reuse) cost += 400.f;   // never along a river
                 // every metre climbed costs (engineers and cyclists both go round when they can)
-                cost += std::min(std::fabs(M.h[nc] - M.h[c]), gmax * len) * (cls == 0 ? 6.f : 4.f);
+                cost += std::min(std::fabs(M.h[nc] - M.h[c]), gmax * len) * P.climbW;
                 if (pd >= 0) {
                     float dot = (MX[d] * MX[pd] + MZ[d] * MZ[pd]) / (dl[d] * dl[pd]);
                     float ang = std::acos(std::clamp(dot, -1.f, 1.f));
-                    cost += ang * ang * (cls == 0 ? 60.f : 35.f);
-                    // a hairpin is expensive, and only after a long straight leg (no zigzags)
-                    // no turn sharper than ~100 degrees: a hairpin is two right-angle bends
-                    // with a stretch between, so its legs lie well apart
+                    // Local terrain steepness: keep roads straight & sweeping on flat ground,
+                    // allow tight switchbacks only when actually climbing/descending a hillside!
+                    float hillSlope = std::hypot(
+                        hs[id(std::min(n - 1, a + 1), b)] - hs[id(std::max(0, a - 1), b)],
+                        hs[id(a, std::min(n - 1, b + 1))] - hs[id(a, std::max(0, b - 1))]) / (2.f * cell);
+                    float flatMul = hillSlope < 0.055f ? 3.2f : (hillSlope < 0.09f ? 1.6f : 0.85f);
+                    cost += ang * ang * P.turnW * flatMul;
+                    // no turn sharper than ~100 degrees; hairpins ONLY on hillsides with a straight leg
                     if (ang > 1.75f) continue;
-                    if (ang > 1.2f) {
-                        if (leg[l] < 60.f) continue;
-                        cost += cls == 0 ? 260.f : 160.f;
+                    if (ang > 1.15f) {
+                        if (leg[l] < 75.f) continue;               // clean straight switchback legs
+                        cost += hillSlope < 0.055f ? P.hairpinW * 4.f : P.hairpinW;
                     }
                 }
                 float ng = g[l] + cost;
@@ -217,7 +368,7 @@ struct Router {
                         if (pd >= 0) ang = std::acos(std::clamp((MX[d] * MX[pd] + MZ[d] * MZ[pd]) / (dl[d] * dl[pd]), -1.f, 1.f));
                         leg[nl] = ang > 0.5f ? len : leg[l] + len;
                     }
-                    float h = 0.55f * std::hypot(X(a) - tx, Z(b) - tz);
+                    float h = 0.72f * std::hypot(X(a) - tx, Z(b) - tz);
                     pq.push({ng + h, nl});
                 }
             }
@@ -235,9 +386,10 @@ struct Router {
             int steps = std::max(std::abs(bi - ai), std::abs(bk - ak)) * 2;
             for (int s = 0; s <= steps; ++s) {
                 int i = int(std::lround(ai + (bi - ai) * float(s) / steps)), k = int(std::lround(ak + (bk - ak) * float(s) / steps));
-                // the road and a cell either side: a later route that comes this close joins it
-                for (int dk = -1; dk <= 1; ++dk)
-                    for (int di = -1; di <= 1; ++di) {
+                // the road and ~20 m either side: a later route that comes this close joins it
+                const int mr = std::max(1, int(std::lround(20.f / cell)));
+                for (int dk = -mr; dk <= mr; ++dk)
+                    for (int di = -mr; di <= mr; ++di) {
                         int a2 = i + di, b2 = k + dk;
                         if (a2 < 0 || b2 < 0 || a2 >= n || b2 >= n) continue;
                         size_t c = id(a2, b2);
@@ -263,8 +415,8 @@ void chaikin(std::vector<RoadPt>& p, int iters) {
         for (size_t j = 0; j + 1 < p.size(); ++j) {
             const RoadPt& a = p[j];
             const RoadPt& b = p[j + 1];
-            o.push_back({lerpf(a.x, b.x, 0.25f), lerpf(a.z, b.z, 0.25f), lerpf(a.y, b.y, 0.25f)});
-            o.push_back({lerpf(a.x, b.x, 0.75f), lerpf(a.z, b.z, 0.75f), lerpf(a.y, b.y, 0.75f)});
+            o.push_back({lerpf(a.x, b.x, 0.25f), lerpf(a.z, b.z, 0.25f), lerpf(a.y, b.y, 0.25f), a.kind, a.cls, a.surface});
+            o.push_back({lerpf(a.x, b.x, 0.75f), lerpf(a.z, b.z, 0.75f), lerpf(a.y, b.y, 0.75f), b.kind, b.cls, b.surface});
         }
         o.push_back(p.back());
         p.swap(o);
@@ -282,9 +434,64 @@ std::vector<RoadPt> resample(const std::vector<RoadPt>& p, float step) {
         while (j + 2 < p.size() && acc[j + 1] < t) ++j;
         float f = (t - acc[j]) / std::max(1e-6f, acc[j + 1] - acc[j]);
         f = std::clamp(f, 0.f, 1.f);
-        o.push_back({lerpf(p[j].x, p[j + 1].x, f), lerpf(p[j].z, p[j + 1].z, f), lerpf(p[j].y, p[j + 1].y, f)});
+        o.push_back({lerpf(p[j].x, p[j + 1].x, f), lerpf(p[j].z, p[j + 1].z, f), lerpf(p[j].y, p[j + 1].y, f),
+                     f < 0.5f ? p[j].kind : p[j + 1].kind, f < 0.5f ? p[j].cls : p[j + 1].cls, f < 0.5f ? p[j].surface : p[j + 1].surface});
     }
     return o;
+}
+// Enforce a width-safe minimum turning radius along a road centerline (endpoints pinned),
+// followed by a centripetal Catmull-Rom spline pass so corners never fold/overlap their ribbon.
+void enforceMinRadius(std::vector<RoadPt>& p, float minR, const std::function<bool(float, float)>& ok = nullptr) {
+    if (p.size() < 4 || minR <= 1.f) return;
+    for (int pass = 0; pass < 18; ++pass) {
+        bool any = false;
+        std::vector<RoadPt> nxt = p;
+        for (size_t i = 1; i + 1 < p.size(); ++i) {
+            float v1x = p[i].x - p[i - 1].x, v1z = p[i].z - p[i - 1].z;
+            float v2x = p[i + 1].x - p[i].x, v2z = p[i + 1].z - p[i].z;
+            float cx = p[i + 1].x - p[i - 1].x, cz = p[i + 1].z - p[i - 1].z;
+            float l1 = std::hypot(v1x, v1z), l2 = std::hypot(v2x, v2z), lc = std::hypot(cx, cz);
+            if (l1 < 0.25f || l2 < 0.25f) continue;
+            float cross = std::fabs(v1x * v2z - v1z * v2x);
+            float dot = (v1x * v2x + v1z * v2z) / (l1 * l2);
+            float R = cross > 1e-4f ? (l1 * l2 * lc) / (2.f * cross) : 1e6f;
+            if (R < minR || dot < 0.15f) {
+                float w = std::clamp(0.45f * (1.f - R / minR) + (dot < 0.15f ? 0.35f : 0.f), 0.12f, 0.55f);
+                float mx = 0.5f * (p[i - 1].x + p[i + 1].x);
+                float mz = 0.5f * (p[i - 1].z + p[i + 1].z);
+                float nx = lerpf(p[i].x, mx, w), nz = lerpf(p[i].z, mz, w);
+                if (!ok || ok(nx, nz)) {
+                    nxt[i].x = nx;
+                    nxt[i].z = nz;
+                    any = true;
+                }
+            }
+        }
+        p.swap(nxt);
+        if (pass == 8) p = resample(p, 5.f);
+        if (!any) break;
+    }
+    p = resample(p, 5.f);
+    // Light Catmull-Rom spline interpolation at midpoints, then resample back to uniform spacing
+    if (p.size() >= 4) {
+        std::vector<RoadPt> sp;
+        sp.reserve(p.size() * 2);
+        sp.push_back(p.front());
+        for (size_t i = 0; i + 1 < p.size(); ++i) {
+            const RoadPt& p0 = p[i > 0 ? i - 1 : 0];
+            const RoadPt& p1 = p[i];
+            const RoadPt& p2 = p[i + 1];
+            const RoadPt& p3 = p[i + 2 < p.size() ? i + 2 : p.size() - 1];
+            // t = 0.5 Catmull-Rom midpoint: (-p0 + 9*p1 + 9*p2 - p3) / 16
+            float mx = (-p0.x + 9.f * p1.x + 9.f * p2.x - p3.x) * 0.0625f;
+            float mz = (-p0.z + 9.f * p1.z + 9.f * p2.z - p3.z) * 0.0625f;
+            float my = 0.5f * (p1.y + p2.y);
+            if (!ok || ok(mx, mz))
+                sp.push_back({mx, mz, my, p1.kind, p1.cls, p1.surface});
+            sp.push_back(p2);
+        }
+        p = resample(sp, 5.f);
+    }
 }
 float polyLen(const std::vector<RoadPt>& p) {
     float L = 0;
@@ -306,6 +513,7 @@ float nearestOn(const std::vector<RoadPt>& p, float x, float z, size_t& seg, flo
 }  // namespace
 
 void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
+    const Scale S = scaleFor(M.params.size, M.cell);
     Router R(M);
     R.prepare();
     const int n = M.n;
@@ -335,19 +543,23 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             }
         struct Cand { float s; int i, k; };
         std::vector<Cand> cands;
-        const int edge = int(900.f / cell), st = 4;
+        const int rSlope = std::max(2, int(std::lround(100.f / cell)));
+        const int rFlat = std::max(2, int(std::lround(80.f / cell)));
+        const int rStep = std::max(1, rFlat / 2);
+        const int edge = std::max(rSlope + 2, int(S.edge / cell));
+        const int st = std::max(2, int(std::lround(80.f / cell)));
         for (int k = edge; k < n - edge; k += st)
             for (int i = edge; i < n - edge; i += st) {
                 size_t c = R.id(i, k);
                 if (R.lake[c] || R.riverW[c] > 0) continue;
-                float sx = (R.hs[R.id(i + 5, k)] - R.hs[R.id(i - 5, k)]) / (10 * cell);
-                float sz = (R.hs[R.id(i, k + 5)] - R.hs[R.id(i, k - 5)]) / (10 * cell);
+                float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
                 float slope = std::hypot(sx, sz);
                 float flat = sstep(0.09f, 0.015f, slope);
                 // and no cliff or canyon edge anywhere close
                 float lo = 1e9f, hi = -1e9f;
-                for (int dk = -4; dk <= 4; dk += 2)
-                    for (int di = -4; di <= 4; di += 2) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
+                for (int dk = -rFlat; dk <= rFlat; dk += rStep)
+                    for (int di = -rFlat; di <= rFlat; di += rStep) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
                 if (hi - lo > 22.f) continue;
                 float d = dw[c];
                 float water = std::exp(-((d - 180.f) * (d - 180.f)) / (2 * 380.f * 380.f)) * sstep(25.f, 70.f, d);
@@ -359,22 +571,21 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                 if (s > 0.2f) cands.push_back({s, i, k});
             }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
-        const float area = M.params.size * M.params.size / 4.2e8f;   // 1 for 20 km
-        const int maxTowns = std::max(2, int(7 * area)), maxVillages = std::max(5, int(40 * area));
+        const int maxTowns = S.maxTowns, maxVillages = S.maxVillages;
         auto farEnough = [&](float x, float z, float d) {
             for (const Town& t : M.towns) if (std::hypot(t.x - x, t.z - z) < d) return false;
             return true;
         };
         for (const Cand& c : cands) {
             if (int(M.towns.size()) >= maxTowns) break;
-            if (!farEnough(X(c.i), Z(c.k), 4200.f)) continue;
+            if (!farEnough(X(c.i), Z(c.k), S.townSpacing)) continue;
             M.towns.push_back({X(c.i), Z(c.k), M.grid(c.i, c.k), 2, ""});
         }
         int nt = int(M.towns.size());
         for (const Cand& c : cands) {
             if (int(M.towns.size()) >= nt + maxVillages) break;
             if (c.s < 0.27f) break;
-            if (!farEnough(X(c.i), Z(c.k), 1350.f)) continue;
+            if (!farEnough(X(c.i), Z(c.k), S.villageSpacing)) continue;
             M.towns.push_back({X(c.i), Z(c.k), M.grid(c.i, c.k), 1, ""});
         }
         // every map has at least three places, so its roads can make a loop (harsh deserts,
@@ -386,12 +597,12 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                     size_t c = R.id(i, k);
                     if (R.lake[c] || R.riverW[c] > 0) continue;
                     float lo = 1e9f, hi = -1e9f;
-                    for (int dk = -4; dk <= 4; dk += 2)
-                        for (int di = -4; di <= 4; di += 2) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
+                    for (int dk = -rFlat; dk <= rFlat; dk += rStep)
+                        for (int di = -rFlat; di <= rFlat; di += rStep) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
                     any.push_back({-(hi - lo) + 2.f * hashf(i, k, M.params.seed + 11), i, k});
                 }
             std::sort(any.begin(), any.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
-            for (float spacing : {2500.f, 1500.f, 900.f})
+            for (float spacing : {S.townSpacing * 0.6f, S.villageSpacing, S.villageSpacing * 0.6f})
                 for (const Cand& c : any) {
                     if (M.towns.size() >= 3) break;
                     if (!farEnough(X(c.i), Z(c.k), spacing)) continue;
@@ -406,38 +617,424 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             t.name = s;
         }
         M.stats.towns = int(M.towns.size());
+
+        // ------------------------------------------------------------ terrain-derived POIs
+        // Hamlets, mountain passes (saddles), viewpoints (prominence), scenic landmarks
+        // (lakeshores, falls/gorges, knolls) and river crossings, spaced with minimum radii.
+        M.pois.clear();
+        auto farFromAll = [&](float x, float z, float dTown, float dSame, NodeType sameType, float dAny = 260.f) {
+            for (const Town& t : M.towns) if (std::hypot(t.x - x, t.z - z) < dTown) return false;
+            for (const Poi& p : M.pois) {
+                float d = std::hypot(p.x - x, p.z - z);
+                if (d < dAny) return false;
+                if (p.type == sameType && d < dSame) return false;
+            }
+            return true;
+        };
+        auto addPoi = [&](float x, float z, NodeType type, int subtype = 0) {
+            std::string nm;
+            for (int tries = 0; tries < 24; ++tries) {
+                nm = poiName(rng, type, subtype);
+                if (!used.count(nm)) break;
+            }
+            used.insert(nm);
+            M.pois.push_back({x, z, M.height(x, z), type, -1, nm});
+        };
+        // Elevation percentiles (for pass / viewpoint thresholds)
+        std::vector<float> hSample;
+        hSample.reserve(2500);
+        for (int k = edge; k < n - edge; k += std::max(1, (n - 2 * edge) / 48))
+            for (int i = edge; i < n - edge; i += std::max(1, (n - 2 * edge) / 48))
+                hSample.push_back(R.hs[R.id(i, k)]);
+        std::sort(hSample.begin(), hSample.end());
+        const float hP45 = hSample.empty() ? 200.f : hSample[hSample.size() * 45 / 100];
+        const float hP65 = hSample.empty() ? 350.f : hSample[hSample.size() * 65 / 100];
+
+        // 1. Hamlets: smaller valley / hillside settlements (gentle slopes, habitable)
+        {
+            std::vector<Cand> hc;
+            for (int k = edge; k < n - edge; k += st)
+                for (int i = edge; i < n - edge; i += st) {
+                    size_t c = R.id(i, k);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                    float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
+                    float slope = std::hypot(sx, sz);
+                    if (slope > 0.115f) continue;
+                    float lo = 1e9f, hi = -1e9f;
+                    for (int dk = -rFlat; dk <= rFlat; dk += rStep)
+                        for (int di = -rFlat; di <= rFlat; di += rStep) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
+                    if (hi - lo > 30.f) continue;
+                    float w[BIOMES];
+                    M.biomeAt(X(i), Z(k), w);
+                    float pen = 0.9f * w[Dunes] + 0.7f * w[Wetland] + 0.65f * w[Alpine] + 0.3f * w[Badlands];
+                    if (M.temp[c] < 0.5f || pen > 0.85f) continue;
+                    float sc = sstep(0.115f, 0.025f, slope) * (1.f - pen) * (0.5f + 0.5f * std::exp(-dw[c] / 500.f)) +
+                               0.15f * hashf(i, k, M.params.seed + 31);
+                    if (sc > 0.25f) hc.push_back({sc, i, k});
+                }
+            std::sort(hc.begin(), hc.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
+            int placed = 0;
+            for (const Cand& c : hc) {
+                if (placed >= S.maxHamlets) break;
+                if (!farFromAll(X(c.i), Z(c.k), S.hamletSpacing, S.hamletSpacing, NodeHamlet)) continue;
+                addPoi(X(c.i), Z(c.k), NodeHamlet);
+                ++placed;
+            }
+        }
+
+        // 2. Mountain passes (saddle points on elevated ridges)
+        {
+            std::vector<Cand> pc;
+            const int rSad = std::max(4, int(std::lround((S.compact ? 150.f : 220.f) / cell)));
+            const int rSadD = std::max(3, int(std::lround(rSad * 0.7071f)));
+            const int pEdge = std::max(edge, rSad + 2);
+            for (int k = pEdge; k < n - pEdge; k += st)
+                for (int i = pEdge; i < n - pEdge; i += st) {
+                    size_t c = R.id(i, k);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    float h0 = R.hs[c];
+                    if (h0 < hP45) continue;
+                    float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                    float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
+                    if (std::hypot(sx, sz) > 0.17f) continue;
+                    float bestSad = 0.f;
+                    // check 2 orthogonal axis pairs: (E-W vs N-S) and (NE-SW vs NW-SE)
+                    const int ox[2][2] = {{rSad, 0}, {rSadD, -rSadD}};
+                    const int oz[2][2] = {{0, rSad}, {rSadD, rSadD}};
+                    for (int p = 0; p < 2; ++p) {
+                        float a1 = R.hs[R.id(i + ox[p][0], k + oz[p][0])], a2 = R.hs[R.id(i - ox[p][0], k - oz[p][0])];
+                        float b1 = R.hs[R.id(i + ox[p][1], k + oz[p][1])], b2 = R.hs[R.id(i - ox[p][1], k - oz[p][1])];
+                        float riseA = std::min(a1, a2) - h0, dropB = h0 - std::max(b1, b2);
+                        float riseB = std::min(b1, b2) - h0, dropA = h0 - std::max(a1, a2);
+                        if (riseA > 12.f && dropB > 8.f) bestSad = std::max(bestSad, std::min(riseA, dropB));
+                        if (riseB > 12.f && dropA > 8.f) bestSad = std::max(bestSad, std::min(riseB, dropA));
+                    }
+                    if (bestSad > 8.f) pc.push_back({bestSad + 3.f * hashf(i, k, M.params.seed + 41), i, k});
+                }
+            std::sort(pc.begin(), pc.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
+            int placed = 0;
+            for (const Cand& c : pc) {
+                if (placed >= S.maxPasses) break;
+                if (!farFromAll(X(c.i), Z(c.k), 450.f, S.passSpacing, NodePass, 350.f)) continue;
+                addPoi(X(c.i), Z(c.k), NodePass);
+                ++placed;
+            }
+        }
+
+        // 3. Viewpoints (elevated overlooks / high prominence with cyclable approach)
+        {
+            std::vector<Cand> vc;
+            const int rRing = std::max(6, int(std::lround((S.compact ? 260.f : 380.f) / cell)));
+            const int vEdge = std::max(edge, rRing + 2);
+            for (int k = vEdge; k < n - vEdge; k += st)
+                for (int i = vEdge; i < n - vEdge; i += st) {
+                    size_t c = R.id(i, k);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    float h0 = R.hs[c];
+                    if (h0 < hP45) continue;
+                    float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                    float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
+                    if (std::hypot(sx, sz) > 0.13f) continue;
+                    float lo = 1e9f, hi = -1e9f;
+                    for (int dk = -rFlat; dk <= rFlat; dk += rStep)
+                        for (int di = -rFlat; di <= rFlat; di += rStep) { float v = M.h[R.id(i + di, k + dk)]; lo = std::min(lo, v); hi = std::max(hi, v); }
+                    if (hi - lo > 28.f) continue;
+                    float rSum = 0.f, rMin = 1e9f;
+                    for (int q = 0; q < 8; ++q) {
+                        int ai = i + int(std::lround(DX8[q] * rRing * ((q & 1) ? 0.7071f : 1.f)));
+                        int bk = k + int(std::lround(DZ8[q] * rRing * ((q & 1) ? 0.7071f : 1.f)));
+                        float hv = R.hs[R.id(ai, bk)];
+                        rSum += hv; rMin = std::min(rMin, hv);
+                    }
+                    float prom = h0 - rSum * 0.125f;
+                    float drop = h0 - rMin;
+                    if (prom > 22.f && drop > 40.f)
+                        vc.push_back({prom + 0.35f * drop + 5.f * hashf(i, k, M.params.seed + 53), i, k});
+                }
+            std::sort(vc.begin(), vc.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
+            int placed = 0;
+            for (const Cand& c : vc) {
+                if (placed >= S.maxViews) break;
+                if (!farFromAll(X(c.i), Z(c.k), 420.f, S.viewSpacing, NodeViewpoint, 350.f)) continue;
+                addPoi(X(c.i), Z(c.k), NodeViewpoint);
+                ++placed;
+            }
+        }
+
+        // 4. Scenic landmarks (lakeshores, falls/gorges, scenic knolls)
+        {
+            struct LCand { float s; int i, k, sub; };
+            std::vector<LCand> lc;
+            // (a) Lakeshore coves on real lakes
+            for (int k = edge; k < n - edge; k += st)
+                for (int i = edge; i < n - edge; i += st) {
+                    size_t c = R.id(i, k);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    if (dw[c] >= 22.f && dw[c] <= 65.f) {
+                        // verify a real lake (area >= 15000 m2) is nearby
+                        int bestL = -1;
+                        int sr = std::max(2, int(std::ceil(70.f / cell)));
+                        for (int dk = -sr; dk <= sr && bestL < 0; dk += 2)
+                            for (int di = -sr; di <= sr && bestL < 0; di += 2) {
+                                int a2 = i + di, b2 = k + dk;
+                                if (a2 < 0 || b2 < 0 || a2 >= n || b2 >= n) continue;
+                                int lid = M.lakeId[R.id(a2, b2)];
+                                if (lid >= 0 && !M.lakes[lid].playa && !M.lakes[lid].pond && M.lakes[lid].area >= 15000.f) bestL = lid;
+                            }
+                        if (bestL >= 0) {
+                            float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                            float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
+                            if (std::hypot(sx, sz) < 0.14f)
+                                lc.push_back({1.2f + 0.00001f * std::min(M.lakes[bestL].area, 150000.f) + 0.3f * hashf(i, k, M.params.seed + 61), i, k, 0});
+                        }
+                    }
+                }
+            // (b) Falls / gorges near steep wet rivers
+            for (const River& Rv : M.rivers) {
+                if (Rv.dry || Rv.pts.size() < 6) continue;
+                for (size_t j = 2; j + 2 < Rv.pts.size(); j += 4) {
+                    const RiverPt& a = Rv.pts[j - 2], &b = Rv.pts[j + 2];
+                    float dl = std::hypot(b.x - a.x, b.z - a.z);
+                    if (dl < 5.f) continue;
+                    float sl = (a.level - b.level) / dl;
+                    if (sl < 0.045f || Rv.pts[j].q < 0.35f) continue;
+                    float nx = -(b.z - a.z) / dl, nz = (b.x - a.x) / dl;
+                    float px = Rv.pts[j].x + nx * (Rv.pts[j].half + 24.f), pz = Rv.pts[j].z + nz * (Rv.pts[j].half + 24.f);
+                    int ci = int(std::lround((px - M.x0) / cell)), ck = int(std::lround((pz - M.z0) / cell));
+                    if (ci < edge || ck < edge || ci >= n - edge || ck >= n - edge) continue;
+                    size_t c = R.id(ci, ck);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    lc.push_back({1.0f + sl * 6.f + 0.2f * hashf(ci, ck, M.params.seed + 67), ci, ck, 1});
+                }
+            }
+            // (c) Historic / scenic knolls (abbey, ruin, standing stones)
+            for (int k = edge; k < n - edge; k += st * 2)
+                for (int i = edge; i < n - edge; i += st * 2) {
+                    size_t c = R.id(i, k);
+                    if (R.lake[c] || R.riverW[c] > 0) continue;
+                    float sx = (R.hs[R.id(i + rSlope, k)] - R.hs[R.id(i - rSlope, k)]) / (2.f * rSlope * cell);
+                    float sz = (R.hs[R.id(i, k + rSlope)] - R.hs[R.id(i, k - rSlope)]) / (2.f * rSlope * cell);
+                    if (std::hypot(sx, sz) > 0.12f) continue;
+                    float w[BIOMES];
+                    M.biomeAt(X(i), Z(k), w);
+                    if (w[Wetland] > 0.4f || w[Dunes] > 0.5f) continue;
+                    lc.push_back({0.55f + 0.35f * (w[Forest] + w[Meadow] + w[Badlands]) + 0.4f * hashf(i, k, M.params.seed + 71), i, k, 2});
+                }
+            std::sort(lc.begin(), lc.end(), [](const LCand& a, const LCand& b) { return a.s > b.s; });
+            int placed = 0;
+            for (const LCand& c : lc) {
+                if (placed >= S.maxLandmarks) break;
+                if (!farFromAll(X(c.i), Z(c.k), 420.f, S.landmarkSpacing, NodeLandmark, 340.f)) continue;
+                addPoi(X(c.i), Z(c.k), NodeLandmark, c.sub);
+                ++placed;
+            }
+        }
+
+        // 5. River crossings (narrow, straight channel sites with level banks)
+        {
+            std::vector<Cand> cc;
+            for (const River& Rv : M.rivers) {
+                if (Rv.dry || Rv.pts.size() < 6) continue;
+                for (size_t j = 3; j + 3 < Rv.pts.size(); j += 4) {
+                    const RiverPt& p = Rv.pts[j];
+                    float rw = 2.f * p.half;
+                    if (rw < 3.5f || rw > 36.f) continue;
+                    float tx = Rv.pts[j + 2].x - Rv.pts[j - 2].x, tz = Rv.pts[j + 2].z - Rv.pts[j - 2].z;
+                    float tl = std::hypot(tx, tz);
+                    if (tl < 1.f) continue;
+                    float nx = -tz / tl, nz = tx / tl;
+                    float off = p.half + 22.f;
+                    int i1 = int(std::lround((p.x + nx * off - M.x0) / cell)), k1 = int(std::lround((p.z + nz * off - M.z0) / cell));
+                    int i2 = int(std::lround((p.x - nx * off - M.x0) / cell)), k2 = int(std::lround((p.z - nz * off - M.z0) / cell));
+                    if (i1 < edge || k1 < edge || i1 >= n - edge || k1 >= n - edge) continue;
+                    if (i2 < edge || k2 < edge || i2 >= n - edge || k2 >= n - edge) continue;
+                    size_t c1 = R.id(i1, k1), c2 = R.id(i2, k2);
+                    if (R.lake[c1] || R.lake[c2] || R.riverW[c1] > 0 || R.riverW[c2] > 0) continue;
+                    float dh = std::fabs(M.h[c1] - M.h[c2]);
+                    if (dh > 8.f) continue;
+                    float sc = (1.f / (1.f + 0.08f * rw)) * (1.f - dh / 10.f) + 0.15f * hashf(i1, k1, M.params.seed + 83);
+                    cc.push_back({sc, i1, k1});
+                }
+            }
+            std::sort(cc.begin(), cc.end(), [](const Cand& a, const Cand& b) { return a.s > b.s; });
+            int placed = 0;
+            for (const Cand& c : cc) {
+                if (placed >= S.maxCrossings) break;
+                if (!farFromAll(X(c.i), Z(c.k), 380.f, S.crossingSpacing, NodeCrossing, 320.f)) continue;
+                addPoi(X(c.i), Z(c.k), NodeCrossing);
+                ++placed;
+            }
+        }
+        M.stats.pois = int(M.pois.size());
     }
     if (M.towns.size() < 2) return;
     if (progress) progress("roads", 0.75f);
 
-    // ---------------------------------------------------------------- the links
-    const int P = int(M.towns.size());
-    struct E { int a, b; float len; int cls; bool tree = false; };
-    std::vector<E> gab;
-    for (int a = 0; a < P; ++a)
-        for (int b = a + 1; b < P; ++b) {
-            float mx = 0.5f * (M.towns[a].x + M.towns[b].x), mz = 0.5f * (M.towns[a].z + M.towns[b].z);
-            float r2 = 0.25f * ((M.towns[a].x - M.towns[b].x) * (M.towns[a].x - M.towns[b].x) + (M.towns[a].z - M.towns[b].z) * (M.towns[a].z - M.towns[b].z));
-            bool ok = true;
-            for (int c = 0; c < P && ok; ++c)
-                if (c != a && c != b && (M.towns[c].x - mx) * (M.towns[c].x - mx) + (M.towns[c].z - mz) * (M.towns[c].z - mz) < r2) ok = false;
-            if (!ok) continue;
-            float len = std::sqrt(r2) * 2;
-            gab.push_back({a, b, len, (M.towns[a].rank == 2 && M.towns[b].rank == 2) ? 0 : 1, false});
+    // ---------------------------------------------------------------- unified sites & planned graph
+    // Build a Delaunay triangulation over all towns and terrain-derived POIs, extract a
+    // terrain-weighted MST backbone, add loop-closing edges for cycling variety, and assign
+    // the 4 road classes (Primary, Secondary, Lane, Gravel).
+    struct Site {
+        float x, z, y;
+        NodeType type;
+        int townIdx = -1;
+        int poiIdx = -1;
+        std::string name;
+    };
+    std::vector<Site> sites;
+    sites.reserve(M.towns.size() + M.pois.size());
+    for (size_t i = 0; i < M.towns.size(); ++i)
+        sites.push_back({M.towns[i].x, M.towns[i].z, M.towns[i].y, M.towns[i].rank >= 2 ? NodeTown : NodeVillage, int(i), -1, M.towns[i].name});
+    for (size_t i = 0; i < M.pois.size(); ++i)
+        sites.push_back({M.pois[i].x, M.pois[i].z, M.pois[i].y, M.pois[i].type, -1, int(i), M.pois[i].name});
+
+    const int P = int(sites.size());
+    struct E { int a, b; float len, weight; int cls; bool tree = false; };
+    std::vector<std::pair<float, float>> sPts;
+    sPts.reserve(P);
+    for (const Site& s : sites) sPts.push_back({s.x, s.z});
+    auto delEdges = delaunayEdges(sPts);
+
+    std::vector<E> candEdges;
+    candEdges.reserve(delEdges.size());
+    for (auto [a, b] : delEdges) {
+        float len = std::hypot(sites[a].x - sites[b].x, sites[a].z - sites[b].z);
+        float dh = std::fabs(sites[a].y - sites[b].y);
+        // Sample along the straight chord to detect intervening mountain ridges or lakes
+        float maxMid = std::max(sites[a].y, sites[b].y);
+        int lakeHits = 0;
+        for (int s = 1; s <= 7; ++s) {
+            float f = float(s) / 8.f;
+            float px = lerpf(sites[a].x, sites[b].x, f), pz = lerpf(sites[a].z, sites[b].z, f);
+            maxMid = std::max(maxMid, M.height(px, pz));
+            int ci = std::clamp(int(std::lround((px - M.x0) / cell)), 0, n - 1);
+            int ck = std::clamp(int(std::lround((pz - M.z0) / cell)), 0, n - 1);
+            if (R.lake[R.id(ci, ck)]) ++lakeHits;
         }
-    std::sort(gab.begin(), gab.end(), [](const E& x, const E& y) { return x.len < y.len; });
+        float ridgeBump = std::max(0.f, maxMid - std::max(sites[a].y, sites[b].y));
+        float gradeW = 1.f + 4.5f * (dh + 1.8f * ridgeBump) / std::max(100.f, len) + 0.35f * lakeHits;
+        bool majorA = sites[a].type == NodeTown || sites[a].type == NodeVillage;
+        bool majorB = sites[b].type == NodeTown || sites[b].type == NodeVillage;
+        float typeW = (majorA && majorB) ? 0.85f : (majorA || majorB ? 1.0f : 1.15f);
+        candEdges.push_back({a, b, len, len * gradeW * typeW, RoadSecondary, false});
+    }
+    std::sort(candEdges.begin(), candEdges.end(), [](const E& x, const E& y) { return x.weight < y.weight; });
+
+    // 1. MST backbone
     std::vector<int> uf(P);
     std::iota(uf.begin(), uf.end(), 0);
     std::function<int(int)> find = [&](int x) { return uf[x] == x ? x : uf[x] = find(uf[x]); };
     std::vector<E> links;
-    for (E e : gab) {
+    std::vector<E> extras;
+    std::vector<std::vector<std::pair<int, float>>> adj(P);
+    for (E e : candEdges) {
         int ra = find(e.a), rb = find(e.b);
-        e.tree = ra != rb;
-        if (e.tree) uf[ra] = rb;
-        if (e.tree || (e.len < 11000.f && U() < 0.92f)) links.push_back(e);
+        if (ra != rb) {
+            uf[ra] = rb;
+            e.tree = true;
+            links.push_back(e);
+            adj[e.a].push_back({e.b, e.len});
+            adj[e.b].push_back({e.a, e.len});
+        } else if (e.len <= S.maxLink) {
+            extras.push_back(e);
+        }
     }
-    // the main roads first, then the minor ones, each shortest first
-    std::stable_sort(links.begin(), links.end(), [](const E& x, const E& y) { return x.cls < y.cls; });
+
+    // 2. Loop-quality extra edges: close meaningful loops (detour ratio >= 1.55) and give
+    // leaf sites (viewpoints, hamlets, landmarks) a second exit so the network has rich loops.
+    auto graphDist = [&](int src, int dst) {
+        std::vector<float> d(P, 1e30f);
+        using QE = std::pair<float, int>;
+        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+        d[src] = 0.f;
+        pq.push({0.f, src});
+        while (!pq.empty()) {
+            auto [cd, u] = pq.top();
+            pq.pop();
+            if (u == dst) return cd;
+            if (cd > d[u]) continue;
+            for (auto [v, w] : adj[u])
+                if (cd + w < d[v]) { d[v] = cd + w; pq.push({d[v], v}); }
+        }
+        return 1e30f;
+    };
+    const int maxDeg = S.compact ? 3 : 4;
+    for (E e : extras) {
+        int da = int(adj[e.a].size()), db = int(adj[e.b].size());
+        if (da >= maxDeg || db >= maxDeg) continue;
+        // Don't force a second destructive road up a steep mountain just to add a loop
+        float avgGrade = std::fabs(sites[e.a].y - sites[e.b].y) / std::max(100.f, e.len);
+        if (avgGrade > 0.095f) continue;
+        float gd = graphDist(e.a, e.b);
+        bool settleLeaf = (da == 1 && (sites[e.a].type == NodeTown || sites[e.a].type == NodeVillage || sites[e.a].type == NodeHamlet)) ||
+                          (db == 1 && (sites[e.b].type == NodeTown || sites[e.b].type == NodeVillage || sites[e.b].type == NodeHamlet));
+        bool goodLoop = gd >= e.len * 1.90f;
+        if ((settleLeaf && gd > e.len * 1.35f) || goodLoop) {
+            links.push_back(e);
+            adj[e.a].push_back({e.b, e.len});
+            adj[e.b].push_back({e.a, e.len});
+        }
+    }
+
+    // 3. Assign the 4 road classes (Primary, Secondary, Lane, Gravel)
+    // Shortest paths between Towns (rank 2) form the Primary road backbone.
+    std::vector<std::vector<std::pair<int, int>>> eAdj(P);
+    for (int i = 0; i < int(links.size()); ++i) {
+        eAdj[links[i].a].push_back({links[i].b, i});
+        eAdj[links[i].b].push_back({links[i].a, i});
+    }
+    std::vector<uint8_t> isPrimary(links.size(), 0);
+    std::vector<int> majorSites;
+    for (int i = 0; i < P; ++i) if (sites[i].type == NodeTown) majorSites.push_back(i);
+    if (majorSites.size() < 2) {
+        for (int i = 0; i < P && majorSites.size() < 3; ++i)
+            if (sites[i].type == NodeVillage) majorSites.push_back(i);
+    }
+    for (size_t i = 0; i < majorSites.size(); ++i) {
+        int src = majorSites[i];
+        std::vector<float> d(P, 1e30f);
+        std::vector<int> viaE(P, -1), viaN(P, -1);
+        using QE = std::pair<float, int>;
+        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+        d[src] = 0.f;
+        pq.push({0.f, src});
+        while (!pq.empty()) {
+            auto [cd, u] = pq.top();
+            pq.pop();
+            if (cd > d[u]) continue;
+            for (auto [v, ei] : eAdj[u]) {
+                float w = links[ei].weight;
+                if (cd + w < d[v]) { d[v] = cd + w; viaE[v] = ei; viaN[v] = u; pq.push({d[v], v}); }
+            }
+        }
+        for (size_t j = i + 1; j < majorSites.size(); ++j) {
+            int cur = majorSites[j];
+            while (cur != src && viaE[cur] >= 0) {
+                isPrimary[viaE[cur]] = 1;
+                cur = viaN[cur];
+            }
+        }
+    }
+    for (size_t i = 0; i < links.size(); ++i) {
+        E& e = links[i];
+        NodeType ta = sites[e.a].type, tb = sites[e.b].type;
+        auto isSettle = [](NodeType t) { return t == NodeTown || t == NodeVillage; };
+        auto isInfra = [](NodeType t) { return t == NodeTown || t == NodeVillage || t == NodeCrossing || t == NodePass; };
+        if (isPrimary[i]) e.cls = RoadPrimary;
+        else if (ta == NodeViewpoint || tb == NodeViewpoint ||
+                 ((ta == NodeLandmark || tb == NodeLandmark) && !isSettle(ta) && !isSettle(tb)) ||
+                 ((ta == NodePass || tb == NodePass) && !isSettle(ta) && !isSettle(tb)))
+            e.cls = RoadGravel;
+        else if (isInfra(ta) && isInfra(tb))
+            e.cls = RoadSecondary;
+        else
+            e.cls = RoadLane;
+    }
+    // Primary first, then Secondary, Lane, Gravel — shortest first within each class
+    std::stable_sort(links.begin(), links.end(), [](const E& x, const E& y) {
+        return x.cls != y.cls ? x.cls < y.cls : x.len < y.len;
+    });
 
     // ---------------------------------------------------------------- route them
     std::vector<Proto> protos;
@@ -454,9 +1051,11 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                 Proto p;
                 p.cls = e.cls;
                 p.joinA = joinFrom; p.joinB = joinTo;
-                if (joinFrom < 0) p.townA = e.a;
-                if (endsAtTown) p.townB = e.b;
+                if (joinFrom < 0) p.townA = sites[e.a].townIdx;
+                if (endsAtTown) p.townB = sites[e.b].townIdx;
                 for (int c : run) p.pts.push_back({X(c % n), Z(c / n), M.h[c]});
+                if (joinFrom >= 0 && joinTo == joinFrom && polyLen(p.pts) < 120.f) { run.clear(); return; }
+                if (joinFrom >= 0 && joinTo >= 0 && polyLen(p.pts) < 68.f) { run.clear(); return; }
                 int rid = int(protos.size());
                 R.mark(run, rid);
                 protos.push_back(std::move(p));
@@ -480,18 +1079,24 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
         if (fresh) flush(-1, true);
         built[bfind(e.a)] = bfind(e.b);
     };
-    auto cellOf = [&](const Town& T) { return int(R.id(int(std::lround((T.x - M.x0) / cell)), int(std::lround((T.z - M.z0) / cell)))); };
+    auto cellOf = [&](const Site& T) {
+        return int(R.id(std::clamp(int(std::lround((T.x - M.x0) / cell)), 1, n - 2),
+                        std::clamp(int(std::lround((T.z - M.z0) / cell)), 1, n - 2)));
+    };
     int done = 0;
     for (const E& e : links) {
-        auto path = R.route(cellOf(M.towns[e.a]), cellOf(M.towns[e.b]), e.cls);
-        if (std::getenv("WMAP_PROFILE")) std::printf("    link %s-%s %.1f km cls %d: %zu cells\n", M.towns[e.a].name.c_str(), M.towns[e.b].name.c_str(), e.len / 1000, e.cls, path.size());
+        auto path = R.route(cellOf(sites[e.a]), cellOf(sites[e.b]), e.cls);
+        if (std::getenv("WMAP_PROFILE")) std::printf("    link %s-%s %.1f km cls %d: %zu cells\n", sites[e.a].name.c_str(), sites[e.b].name.c_str(), e.len / 1000, e.cls, path.size());
         if (progress) progress("roads", 0.75f + 0.15f * float(++done) / links.size());
         if (path.size() < 2) continue;
-        if (!e.tree) {   // optional links that need a staircase of hairpins or a long detour aren't built
-            int hairpins = 0;
+        if (!e.tree) {   // optional links that scar mountains, need excessive hairpins, or detour wildly aren't built
+            int hairpins = 0, steepSteps = 0;
             float plen = 0;
+            const float gmax = PROF[std::clamp(e.cls, 0, ROAD_CLASSES - 1)].gmax;
             for (size_t j = 1; j < path.size(); ++j) {
-                plen += std::hypot(float(path[j] % n - path[j - 1] % n), float(path[j] / n - path[j - 1] / n)) * cell;
+                float ds = std::hypot(float(path[j] % n - path[j - 1] % n), float(path[j] / n - path[j - 1] / n)) * cell;
+                plen += ds;
+                if (ds > 1.f && std::fabs(M.h[path[j]] - M.h[path[j - 1]]) / ds > gmax * 1.05f) ++steepSteps;
                 if (j + 1 < path.size()) {
                     float ax = float(path[j] % n - path[j - 1] % n), az = float(path[j] / n - path[j - 1] / n);
                     float bx = float(path[j + 1] % n - path[j] % n), bz = float(path[j + 1] / n - path[j] / n);
@@ -499,11 +1104,15 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                     hairpins += c < 0.35f;
                 }
             }
-            if (hairpins > 4 || plen > 2.4f * e.len) continue;
+            int maxHairpins = e.cls >= RoadLane ? 5 : 3;
+            float maxDetour = e.cls >= RoadLane ? 2.2f : 1.9f;
+            // Reject optional road if it would carve/tunnel deeply into a mountainside
+            if (steepSteps > int(path.size()) / 12 + 2) continue;
+            if (hairpins > maxHairpins || plen > maxDetour * e.len) continue;
         }
         lay(e, path);
     }
-    // every place reachable: any town left on its own is joined to the nearest connected one
+    // every place reachable: any site left on its own is joined to the nearest connected one
     // (with a wider search), until the network is one piece
     for (int pass = 0; pass < 3; ++pass) {
         std::map<int, int> size;
@@ -516,22 +1125,166 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             float bd = 1e30f;
             for (int u = 0; u < P; ++u)
                 if (bfind(u) == mainRoot) {
-                    float d = std::hypot(M.towns[t].x - M.towns[u].x, M.towns[t].z - M.towns[u].z);
+                    float d = std::hypot(sites[t].x - sites[u].x, sites[t].z - sites[u].z);
                     if (d < bd) { bd = d; best = u; }
                 }
             if (best < 0) continue;
-            E e{t, best, bd, 1, true};
-            auto path = R.route(cellOf(M.towns[t]), cellOf(M.towns[best]), 1, 2.5f);
+            int fallbackCls = (sites[t].type == NodeViewpoint || sites[t].type == NodeLandmark) ? RoadGravel : RoadLane;
+            E e{t, best, bd, bd, fallbackCls, true};
+            auto path = R.route(cellOf(sites[t]), cellOf(sites[best]), fallbackCls, 2.5f);
             if (path.size() >= 2) lay(e, path);
         }
     }
 
+    // ---------------------------------------------------------------- town street loops
+    // Give major towns (rank 2) a small cobbled side-street loop / market-square bypass
+    // anchored to their main road, so riding into a town offers real town junctions.
+    {
+        auto cellOk = [&](float x, float z, float refY) {
+            int ci = int(std::lround((x - M.x0) / cell)), ck = int(std::lround((z - M.z0) / cell));
+            if (ci < 4 || ck < 4 || ci >= n - 4 || ck >= n - 4) return false;
+            size_t c = R.id(ci, ck);
+            if (R.lake[c] || R.riverW[c] > 0) return false;
+            return std::fabs(M.h[c] - refY) < 10.f;
+        };
+        for (size_t ti = 0; ti < M.towns.size(); ++ti) {
+            const Town& T = M.towns[ti];
+            if (T.rank < 2) continue;
+            // find a proto road starting/ending near this town
+            int anchorR = -1;
+            bool atStart = true;
+            for (size_t r = 0; r < protos.size(); ++r) {
+                if (protos[r].pts.size() < 6) continue;
+                if (std::hypot(protos[r].pts.front().x - T.x, protos[r].pts.front().z - T.z) < 40.f) {
+                    anchorR = int(r); atStart = true; break;
+                }
+                if (std::hypot(protos[r].pts.back().x - T.x, protos[r].pts.back().z - T.z) < 40.f) {
+                    anchorR = int(r); atStart = false; break;
+                }
+            }
+            if (anchorR < 0) continue;
+            const auto& Q = protos[anchorR].pts;
+            // pick a point ~140 m along the anchor road to rejoin it (leaving room for clean junctions)
+            float acc = 0, qLen = polyLen(Q);
+            if (qLen < 300.f) continue;
+            size_t jRejoin = 0;
+            bool found = false;
+            for (size_t s = 1; s < Q.size(); ++s) {
+                size_t qi = atStart ? s : Q.size() - 1 - s;
+                size_t qp = atStart ? qi - 1 : qi + 1;
+                acc += std::hypot(Q[qi].x - Q[qp].x, Q[qi].z - Q[qp].z);
+                if (acc >= 140.f && qLen - acc >= 140.f) { jRejoin = qi; found = true; break; }
+            }
+            if (!found) continue;
+            const RoadPt& p0 = atStart ? Q.front() : Q.back();
+            const RoadPt& p1 = Q[jRejoin];
+            // ensure p1 isn't close to another proto's junction on Q
+            bool nearOther = false;
+            for (size_t r = 0; r < protos.size(); ++r) {
+                if (int(r) == anchorR || protos[r].pts.empty()) continue;
+                if (std::hypot(protos[r].pts.front().x - p1.x, protos[r].pts.front().z - p1.z) < 95.f ||
+                    std::hypot(protos[r].pts.back().x - p1.x, protos[r].pts.back().z - p1.z) < 95.f) { nearOther = true; break; }
+            }
+            if (nearOther) continue;
+            float dx = p1.x - p0.x, dz = p1.z - p0.z, dl = std::max(1e-3f, std::hypot(dx, dz));
+            float nx = -dz / dl, nz = dx / dl;
+            // try both sides of the road for a clean, flat square loop (~75 m deep, ~270 m long)
+            for (float side : {1.f, -1.f}) {
+                const float depth = 75.f * side;
+                RoadPt c1{p0.x + dx * 0.15f + nx * depth, p0.z + dz * 0.15f + nz * depth, 0.f};
+                RoadPt c2{p0.x + dx * 0.85f + nx * depth, p0.z + dz * 0.85f + nz * depth, 0.f};
+                bool ok = cellOk(c1.x, c1.z, T.y) && cellOk(c2.x, c2.z, T.y) &&
+                          cellOk(0.5f * (c1.x + c2.x), 0.5f * (c1.z + c2.z), T.y) &&
+                          cellOk(0.5f * (p0.x + c1.x), 0.5f * (p0.z + c1.z), T.y) &&
+                          cellOk(0.5f * (p1.x + c2.x), 0.5f * (p1.z + c2.z), T.y);
+                if (!ok) continue;
+                Proto st;
+                st.cls = RoadLane;
+                st.joinA = anchorR;
+                st.joinB = anchorR;
+                st.pts = {p0, c1, c2, p1};
+                int rid = int(protos.size());
+                std::vector<int> scells;
+                for (const RoadPt& pt : st.pts) {
+                    int ci = std::clamp(int(std::lround((pt.x - M.x0) / cell)), 1, n - 2);
+                    int ck = std::clamp(int(std::lround((pt.z - M.z0) / cell)), 1, n - 2);
+                    scells.push_back(int(R.id(ci, ck)));
+                }
+                R.mark(scells, rid);
+                protos.push_back(std::move(st));
+                break;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- shape them, then the graph
+    // Terrain-aware path simplification before spline smoothing: removes unnecessary A*
+    // wiggles on flat/gentle ground while preserving hillside switchbacks and avoiding lakes.
+    auto simplifyPath = [&](const std::vector<RoadPt>& pts, int cls) {
+        if (pts.size() <= 3) return pts;
+        const float gc = PROF[std::clamp(cls, 0, ROAD_CLASSES - 1)].gc;
+        auto chordValid = [&](const RoadPt& a, const RoadPt& b) {
+            float L = std::hypot(b.x - a.x, b.z - a.z);
+            if (L < 1.f) return true;
+            int steps = std::max(2, int(std::ceil(L / (cell * 1.2f))));
+            float prevH = M.height(a.x, a.z);
+            float ds = L / steps;
+            for (int s = 1; s <= steps; ++s) {
+                float f = float(s) / steps;
+                float px = lerpf(a.x, b.x, f), pz = lerpf(a.z, b.z, f);
+                int ci = std::clamp(int(std::lround((px - M.x0) / cell)), 0, n - 1);
+                int ck = std::clamp(int(std::lround((pz - M.z0) / cell)), 0, n - 1);
+                if (R.lake[R.id(ci, ck)]) return false;
+                float curH = M.height(px, pz);
+                if (std::fabs(curH - prevH) / ds > gc * 0.95f) return false;
+                prevH = curH;
+            }
+            return true;
+        };
+        std::vector<uint8_t> keep(pts.size(), 0);
+        keep.front() = keep.back() = 1;
+        std::function<void(size_t, size_t)> dp = [&](size_t a, size_t b) {
+            if (b <= a + 1) return;
+            float maxD = 0.f;
+            size_t best = a;
+            float maxSlope = 0.f;
+            for (size_t j = a + 1; j < b; ++j) {
+                float t;
+                float d = segDist(pts[j].x, pts[j].z, pts[a].x, pts[a].z, pts[b].x, pts[b].z, t);
+                if (d > maxD) { maxD = d; best = j; }
+                int ci = std::clamp(int(std::lround((pts[j].x - M.x0) / cell)), 1, n - 2);
+                int ck = std::clamp(int(std::lround((pts[j].z - M.z0) / cell)), 1, n - 2);
+                float sl = std::hypot(R.hs[R.id(ci + 1, ck)] - R.hs[R.id(ci - 1, ck)],
+                                      R.hs[R.id(ci, ck + 1)] - R.hs[R.id(ci, ck - 1)]) / (2.f * cell);
+                maxSlope = std::max(maxSlope, sl);
+            }
+            // Larger tolerance on flat plains (straightens needless wiggles), tight on mountain switchbacks
+            float tol = maxSlope < 0.055f ? 22.f : (maxSlope < 0.09f ? 10.f : 4.5f);
+            if (maxD > tol || !chordValid(pts[a], pts[b])) {
+                if (best == a) best = (a + b) / 2;
+                keep[best] = 1;
+                dp(a, best);
+                dp(best, b);
+            }
+        };
+        dp(0, pts.size() - 1);
+        std::vector<RoadPt> out;
+        for (size_t j = 0; j < pts.size(); ++j) if (keep[j]) out.push_back(pts[j]);
+        return out;
+    };
     // (a function: it is rebuilt after the dead-end pass below adds roads)
     auto buildGraph = [&](std::vector<Proto> protos) {
+        auto dryOk = [&](float x, float z) {
+            int ci = std::clamp(int(std::lround((x - M.x0) / cell)), 0, n - 1);
+            int ck = std::clamp(int(std::lround((z - M.z0) / cell)), 0, n - 1);
+            return !R.lake[R.id(ci, ck)];
+        };
         for (Proto& p : protos) {
+            p.pts = simplifyPath(p.pts, p.cls);
             chaikin(p.pts, 3);
             p.pts = resample(p.pts, 5.f);
+            enforceMinRadius(p.pts, roadHalfWidth(p.cls) + 5.5f, dryOk);
+            if ((p.joinA >= 0 || p.joinB >= 0) && polyLen(p.pts) < 68.f) p.pts.clear();
         }
         // branch roads start exactly on the road they leave
         struct Split { int road; size_t seg; float t; float x, z; };
@@ -634,6 +1387,7 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
         for (size_t r = 0; r < M.roads.size(); ++r) {
             Road& rd = M.roads[r];
             rd.pts = resample(rd.pts, 5.f);
+            enforceMinRadius(rd.pts, roadHalfWidth(rd.cls) + 5.5f, dryOk);
             rd.length = polyLen(rd.pts);
             rd.a = nodeAt(rd.pts.front().x, rd.pts.front().z);
             rd.b = nodeAt(rd.pts.back().x, rd.pts.back().z);
@@ -654,11 +1408,11 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             int i = std::clamp(int(std::lround((x - M.x0) / cell)), 1, n - 2), k = std::clamp(int(std::lround((z - M.z0) / cell)), 1, n - 2);
             return int(R.id(i, k));
         };
-        auto nearestTown = [&](float x, float z) {
+        auto nearestSite = [&](float x, float z) {
             int best = 0;
             float bd = 1e30f;
             for (int t = 0; t < P; ++t) {
-                float d = std::hypot(M.towns[t].x - x, M.towns[t].z - z);
+                float d = std::hypot(sites[t].x - x, sites[t].z - z);
                 if (d < bd) { bd = d; best = t; }
             }
             return best;
@@ -697,20 +1451,28 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                 for (size_t v = 0; v < M.nodes.size(); ++v) {
                     if (int(v) == u || M.nodes[v].roads.empty()) continue;
                     float eu = std::hypot(M.nodes[v].x - U0.x, M.nodes[v].z - U0.z);
-                    if (eu < 250.f || eu > 14000.f) continue;
+                    if (eu < S.loopMin * 0.4f || eu > S.loopMax) continue;
                     // the loop it closes must be worth riding (not a short-cut across the stub's own bend)
-                    if (gd[v] - eu < 600.f) continue;
+                    if (gd[v] - eu < S.loopMin) continue;
                     float sc = eu * (M.nodes[v].roads.size() == 1 ? 0.6f : 1.f);
                     cands.push_back({int(v), sc, false});
                 }
                 std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.score < y.score; });
-                // last resort (e.g. two places, one road): a second road to somewhere already reachable,
-                // kept off the existing way there, so the two make a loop
-                for (size_t v = 0; v < M.nodes.size(); ++v) {
-                    if (int(v) == u || M.nodes[v].roads.empty() || gd[v] > 1e29f) continue;
-                    float eu = std::hypot(M.nodes[v].x - U0.x, M.nodes[v].z - U0.z);
-                    if (eu < 600.f || eu > 14000.f) continue;
-                    cands.push_back({int(v), 1e6f + eu, true});
+                auto isSettlementNode = [&](float x, float z) {
+                    for (const Town& t : M.towns)
+                        if (std::hypot(t.x - x, t.z - z) < 85.f) return true;
+                    return false;
+                };
+                const bool uIsTown = isSettlementNode(U0.x, U0.z);
+                // last resort ONLY when the whole network is a single road between two places:
+                // never create parallel twin tracks alongside existing roads in a normal network
+                if (M.roads.size() <= 2) {
+                    for (size_t v = 0; v < M.nodes.size(); ++v) {
+                        if (int(v) == u || M.nodes[v].roads.empty() || gd[v] > 1e29f) continue;
+                        float eu = std::hypot(M.nodes[v].x - U0.x, M.nodes[v].z - U0.z);
+                        if (eu < S.loopMin || eu > S.loopMax) continue;
+                        cands.push_back({int(v), 1e6f + eu, true});
+                    }
                 }
                 std::stable_sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.score < y.score; });
                 // keep off the road u already has (the router's own cells for it, which can sit a
@@ -825,12 +1587,26 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                     }
                     clean[cu] = 0;
                     clean[cv] = 0;
-                    auto path = R.route(cu, cv, 1, 2.5f, &clean, 1.f);
-                    if (path.size() < 2) path = R.route(cu, cv, 1, 6.f, &clean, 1.f);
-                    if (path.size() < 2) path = R.route(cu, cv, 1, 2.5f, use, 1.f);
-                    if (path.size() < 2) path = R.route(cu, cv, 1, 6.f, use, 1.f);   // boxed in: search wider
+                    int loopCls = U0.roads.empty() ? RoadLane : std::max(int(RoadSecondary), M.roads[U0.roads[0]].cls);
+                    auto path = R.route(cu, cv, loopCls, 2.5f, &clean, 1.f);
+                    if (path.size() < 2) path = R.route(cu, cv, loopCls, 6.f, &clean, 1.f);
+                    if (path.size() < 2) path = R.route(cu, cv, loopCls, 2.5f, use, 1.f);
+                    if (path.size() < 2) path = R.route(cu, cv, loopCls, 6.f, use, 1.f);   // boxed in: search wider
                     if (path.size() < 2) continue;
-                    E e{nearestTown(U0.x, U0.z), nearestTown(M.nodes[v].x, M.nodes[v].z), cands[ci].score, 1, true};
+                    // Don't carve a destructive second road across a mountain just to close a non-town spur:
+                    // let the spur pruner drop it cleanly instead of scarring the hillside.
+                    if (!uIsTown) {
+                        int steepS = 0;
+                        float plen = 0.f;
+                        const float gmax = PROF[std::clamp(loopCls, 0, ROAD_CLASSES - 1)].gmax;
+                        for (size_t j = 1; j < path.size(); ++j) {
+                            float ds = std::hypot(float(path[j] % n - path[j - 1] % n), float(path[j] / n - path[j - 1] / n)) * cell;
+                            plen += ds;
+                            if (ds > 1.f && std::fabs(M.h[path[j]] - M.h[path[j - 1]]) / ds > gmax * 1.05f) ++steepS;
+                        }
+                        if (steepS > int(path.size()) / 14 + 1 || plen > 2.1f * std::hypot(M.nodes[v].x - U0.x, M.nodes[v].z - U0.z)) continue;
+                    }
+                    E e{nearestSite(U0.x, U0.z), nearestSite(M.nodes[v].x, M.nodes[v].z), cands[ci].score, cands[ci].score, loopCls, true};
                     size_t before = protos.size();
                     lay(e, path);
                     if (std::getenv("WMAP_PROFILE")) {
@@ -891,19 +1667,32 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
 
     // ---------------------------------------------------------------- profiles
     // The road lies on the land: the ground under it, lightly smoothed, held to a rideable
-    // grade (12 % main roads, 15 % minor). Where the land is steeper than that the road goes
-    // into it (a cutting, then a tunnel); where it would fly high over the land it is a
-    // bridge. Rivers are bridged with clearance; lake shores are kept dry.
+    // grade per class (10.5% primary .. 15.5% gravel). First relax node heights across the
+    // graph so every road's endpoints are mutually reachable within its grade cap; then
+    // profile each road inside that feasible corridor so every junction matches cleanly and
+    // no step ever exceeds the class grade cap.
     struct Lift { float s, need, reach = 1e9f; };   // (reach: how far its ramps may run)
-    // main roads first, longest first: a road meets a junction at the height the roads already
-    // through it have there (a branch out of a tunnel starts in the tunnel)
-    std::vector<int> order(M.roads.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        return M.roads[a].cls != M.roads[b].cls ? M.roads[a].cls < M.roads[b].cls : M.roads[a].length > M.roads[b].length;
-    });
-    std::vector<float> nodeY(M.nodes.size(), std::numeric_limits<float>::quiet_NaN());
-    for (int ri : order) {
+    std::vector<float> nodeY(M.nodes.size(), 0.f);
+    for (size_t i = 0; i < M.nodes.size(); ++i) nodeY[i] = M.height(M.nodes[i].x, M.nodes[i].z);
+    for (int iter = 0; iter < 40; ++iter) {
+        bool moved = false;
+        for (const Road& rd : M.roads) {
+            if (rd.a < 0 || rd.b < 0 || rd.a == rd.b) continue;
+            float gc = PROF[std::clamp(rd.cls, 0, ROAD_CLASSES - 1)].gc;
+            float maxDh = gc * rd.length * 0.92f;
+            float dh = nodeY[rd.b] - nodeY[rd.a];
+            if (std::fabs(dh) <= maxDh) continue;
+            float ex = std::fabs(dh) - maxDh;
+            // only pull the higher node down (never lift a node above ground into a flying viaduct)
+            if (dh > 0) nodeY[rd.b] -= ex;
+            else        nodeY[rd.a] -= ex;
+            moved = true;
+        }
+        if (!moved) break;
+    }
+    for (size_t i = 0; i < M.nodes.size(); ++i) M.nodes[i].y = nodeY[i];
+
+    for (size_t ri = 0; ri < M.roads.size(); ++ri) {
         Road& rd = M.roads[ri];
         const size_t N = rd.pts.size();
         std::vector<float> g(N), y(N), s(N, 0.f);
@@ -963,17 +1752,16 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             if (lv > -1e8f && y[j] < lv + 1.2f && lv < g[j] + 3.f) lifts.push_back({s[j], lv + 1.2f, 40.f});   // a shore: only locally
         }
         // rideable: cut down through what's too steep, rather than up and over it
-        const float gc = rd.cls == 0 ? 0.12f : 0.15f;
-        // the grade-held profiles under the land (all cutting) and over it (all embankment);
-        // the road takes the middle way where they are close, cut and fill in balance - on a long
-        // climb that is steeper in steps than the cap it stays with the land instead of falling
-        // ever further behind it; through real relief it goes under (a tunnel)
+        const float gc = PROF[std::clamp(rd.cls, 0, ROAD_CLASSES - 1)].gc;
+        const float pinA = nodeY[rd.a], pinB = nodeY[rd.b], L = s[N - 1];
+        y.front() = pinA;
+        y.back() = pinB;
         std::vector<float> up(y), dn(y);
         for (size_t j = 1; j < N; ++j) up[j] = std::min(up[j], up[j - 1] + gc * (s[j] - s[j - 1]));
         for (long j = long(N) - 2; j >= 0; --j) up[j] = std::min(up[j], up[j + 1] + gc * (s[j + 1] - s[j]));
         for (size_t j = 1; j < N; ++j) dn[j] = std::max(dn[j], dn[j - 1] - gc * (s[j] - s[j - 1]));
         for (long j = long(N) - 2; j >= 0; --j) dn[j] = std::max(dn[j], dn[j + 1] - gc * (s[j + 1] - s[j]));
-        for (size_t j = 0; j < N; ++j) up[j] += 0.5f * std::min(dn[j] - up[j], 24.f);   // (big relief: under it)
+        for (size_t j = 0; j < N; ++j) up[j] += 0.25f * std::min(dn[j] - up[j], 6.f);   // stay hugging the land (no flying viaducts)
         // a river or shore far above the road's own line is passed under (the road is in a
         // tunnel or a deep cutting there), not climbed to
         {
@@ -982,61 +1770,47 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                 return up[std::min(j, N - 1)];
             };
             std::vector<Lift> keep;
-            for (const Lift& L : lifts) {
-                if (L.need - lineAt(L.s) < 18.f) { keep.push_back(L); continue; }
+            for (const Lift& Lf : lifts) {
+                if (Lf.need - lineAt(Lf.s) < 18.f) { keep.push_back(Lf); continue; }
                 for (size_t q = 0; q < rd.cross.size(); ++q)
-                    if (std::fabs(rd.cross[q].first - L.s) < 0.01f) { rd.cross.erase(rd.cross.begin() + long(q)); break; }
+                    if (std::fabs(rd.cross[q].first - Lf.s) < 0.01f) { rd.cross.erase(rd.cross.begin() + long(q)); break; }
             }
             lifts.swap(keep);
         }
         // ... and where something (a bridge) has to stay up, its ramps fill in
         for (size_t j = 0; j < N; ++j) {
             float need = -1e9f;
-            for (const Lift& L : lifts)
-                if (std::fabs(s[j] - L.s) < L.reach) need = std::max(need, L.need - gc * std::max(0.f, std::fabs(s[j] - L.s) - 8.f));
+            for (const Lift& Lf : lifts)
+                if (std::fabs(s[j] - Lf.s) < Lf.reach) need = std::max(need, Lf.need - gc * std::max(0.f, std::fabs(s[j] - Lf.s) - 8.f));
             y[j] = std::max(up[j], need);
         }
-        for (int end = 0; end < 2; ++end) {
-            float pin = nodeY[end == 0 ? rd.a : rd.b];
-            if (std::isnan(pin)) continue;
-            for (size_t j = 0; j < N; ++j) {
-                float d = end == 0 ? s[j] : s[N - 1] - s[j];
-                y[j] = std::clamp(y[j], pin - gc * d, pin + gc * d);
-            }
+        // hold inside the mutually-reachable corridor between pinA and pinB, then enforce gc
+        for (size_t j = 0; j < N; ++j) {
+            float lo = std::max(pinA - gc * s[j], pinB - gc * (L - s[j]));
+            float hi = std::min(pinA + gc * s[j], pinB + gc * (L - s[j]));
+            if (lo <= hi) y[j] = std::clamp(y[j], lo, hi);
+            else y[j] = lerpf(pinA, pinB, L > 1e-3f ? s[j] / L : 0.f);
         }
-        if (std::isnan(nodeY[rd.a])) nodeY[rd.a] = y.front();
-        if (std::isnan(nodeY[rd.b])) nodeY[rd.b] = y.back();
+        y.front() = pinA;
+        y.back() = pinB;
+        for (size_t j = 1; j < N; ++j) {
+            float d = gc * (s[j] - s[j - 1]);
+            y[j] = std::clamp(y[j], y[j - 1] - d, y[j - 1] + d);
+        }
+        for (long j = long(N) - 2; j >= 0; --j) {
+            float d = gc * (s[j + 1] - s[j]);
+            y[j] = std::clamp(y[j], y[j + 1] - d, y[j + 1] + d);
+        }
         for (size_t j = 0; j < N; ++j) rd.pts[j].y = y[j];
-    }
-    // every road meeting at a node meets at one height: the mean of the ends, each road eased
-    // onto it (only small differences: they all follow the same land)
-    for (size_t i = 0; i < M.nodes.size(); ++i) {
-        Node& nd = M.nodes[i];
-        double sum = 0;
-        int cnt = 0;
-        for (int r : nd.roads) {
-            const Road& rd = M.roads[r];
-            if (rd.a == int(i)) { sum += rd.pts.front().y; ++cnt; }
-            if (rd.b == int(i)) { sum += rd.pts.back().y; ++cnt; }
-        }
-        if (!cnt) continue;
-        nd.y = float(sum / cnt);
-        for (int r : nd.roads) {
-            Road& rd = M.roads[r];
-            for (int end = 0; end < 2; ++end) {
-                if ((end == 0 ? rd.a : rd.b) != int(i)) continue;
-                float delta = nd.y - (end == 0 ? rd.pts.front().y : rd.pts.back().y);
-                if (std::fabs(delta) < 0.01f) continue;
-                float span = std::clamp(std::fabs(delta) / 0.05f, 60.f, std::max(60.f, rd.length * 0.5f));
-                float acc = 0;
-                int N = int(rd.pts.size());
-                for (int q = 0; q < N; ++q) {
-                    int qi = end == 0 ? q : N - 1 - q;
-                    if (q > 0) { int qp = end == 0 ? qi - 1 : qi + 1; acc += std::hypot(rd.pts[qi].x - rd.pts[qp].x, rd.pts[qi].z - rd.pts[qp].z); }
-                    if (acc > span) break;
-                    rd.pts[qi].y += delta * (1.f - sstep(0.f, span, acc));
-                }
+        // drop river-crossing bridge markers where endpoint pinning pushed the road under the river
+        {
+            std::vector<std::pair<float, float>> keepC;
+            for (auto [sc, half] : rd.cross) {
+                size_t j = size_t(std::lower_bound(s.begin(), s.end(), sc) - s.begin());
+                j = std::min(j, N - 1);
+                if (rd.pts[j].y >= g[j] + 1.5f) keepC.push_back({sc, half});
             }
+            rd.cross.swap(keepC);
         }
     }
 
@@ -1108,6 +1882,7 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
                         if (nearestOn(rd.pts, rp.x, rp.z, sg, tt) < rp.half + 2.f && int(sg) >= a - 1 && int(sg) <= b) { lvl = std::min(lvl, rp.level); width = std::max(width, 2 * rp.half); }
                     }
             }
+            if (rd.pts[m].y <= lvl + 2.2f) return;
             float hx = rd.pts[std::min(b, N - 1)].x - rd.pts[a].x, hz = rd.pts[std::min(b, N - 1)].z - rd.pts[a].z, hl = std::max(1e-3f, std::hypot(hx, hz));
             Bridge br;
             br.x = rd.pts[m].x; br.z = rd.pts[m].z; br.roadY = rd.pts[m].y;
@@ -1116,29 +1891,23 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             br.road = int(r); br.i0 = a; br.i1 = b;
             M.bridges.push_back(br);
         };
-        // river crossings: across the water and on over low banks (up to ~80 m each side)
+        // river crossings only: across the water and low banks (up to ~40 m each side; no giant dry-land viaducts)
         runs([&](int j) { return rd.pts[j].kind == 0 && wet[j]; }, 1.f, [&](int a, int b) {
-            for (int q = 0; q < 16 && a > 0 && rd.pts[a - 1].kind == 0 && rd.pts[a - 1].y - g[a - 1] > 4.f; ++q) --a;
-            for (int q = 0; q < 16 && b < N - 1 && rd.pts[b + 1].kind == 0 && rd.pts[b + 1].y - g[b + 1] > 4.f; ++q) ++b;
+            for (int q = 0; q < 8 && a > 0 && rd.pts[a - 1].kind == 0 && rd.pts[a - 1].y - g[a - 1] > 3.5f; ++q) --a;
+            for (int q = 0; q < 8 && b < N - 1 && rd.pts[b + 1].kind == 0 && rd.pts[b + 1].y - g[b + 1] > 3.5f; ++q) ++b;
             bridgeRun(a, b);
         });
-        // over dry land: a real viaduct (high, a while), else just an embankment (the land is
-        // filled up to it)
-        runs([&](int j) { return rd.pts[j].kind == 0 && rd.pts[j].y - g[j] > BRIDGE_CLEAR; }, 30.f, [&](int a, int b) {
-            float peak = 0;
-            for (int q = a; q <= b; ++q) peak = std::max(peak, rd.pts[q].y - g[q]);
-            if (peak >= 15.f) bridgeRun(a, b);
-        });
+        (void)BRIDGE_CLEAR;
     }
 
     // ---------------------------------------------------------------- cut and fill
-    // where the road is on the land, the grid is shaped to it (the fine formation is analytic,
-    // at sample time); tunnels and bridges leave the land alone
+    // where the road is on the land, the grid is shaped gently to it (tight corridor so roads
+    // don't carve wide scars into mountainsides); tunnels and bridges leave the land alone
     {
         const size_t NN = size_t(n) * n;
         std::vector<float> nd(NN, 1e9f), ny(NN, 0.f);
         std::vector<uint8_t> free(NN, 0);
-        const float reach = 40.f;
+        const float reach = 20.f;
         for (const Road& rd : M.roads)
             for (size_t j = 0; j < rd.pts.size(); j += 2) {
                 const RoadPt& p = rd.pts[j];
@@ -1156,11 +1925,11 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             }
         for (size_t c = 0; c < NN; ++c) {
             if (nd[c] > reach || R.lake[c] || free[c] || R.riverW[c] > 0) continue;
-            float w0 = HW + 3.f;
-            float lim = std::max(0.f, nd[c] - w0) * 0.7f;
+            float w0 = HW + 1.5f;
+            float lim = std::max(0.f, nd[c] - w0) * 0.9f;
             float target = ny[c] - 0.3f;
             float shaped = target + std::clamp(M.h[c] - target, -lim, lim);
-            M.h[c] = lerpf(shaped, M.h[c], sstep(12.f, 34.f, nd[c]));
+            M.h[c] = lerpf(shaped, M.h[c], sstep(7.f, 18.f, nd[c]));
         }
     }
     for (size_t t = 0; t < M.towns.size(); ++t) {
@@ -1171,8 +1940,71 @@ void buildRoads(Map& M, std::mt19937& rng, const Progress& progress) {
             float d = std::hypot(M.nodes[i].x - T.x, M.nodes[i].z - T.z);
             if (d < best) { best = d; bn = int(i); }
         }
-        if (bn >= 0 && best < 120.f && M.nodes[bn].town < 0) { M.nodes[bn].town = int(t); T.y = M.nodes[bn].y; }
+        if (bn >= 0 && best < 120.f && M.nodes[bn].town < 0) {
+            M.nodes[bn].town = int(t);
+            M.nodes[bn].type = T.rank >= 2 ? NodeTown : NodeVillage;
+            T.y = M.nodes[bn].y;
+        }
     }
+    for (size_t p = 0; p < M.pois.size(); ++p) {
+        Poi& Q = M.pois[p];
+        float best = 1e9f;
+        int bn = -1;
+        for (size_t i = 0; i < M.nodes.size(); ++i) {
+            float d = std::hypot(M.nodes[i].x - Q.x, M.nodes[i].z - Q.z);
+            if (d < best) { best = d; bn = int(i); }
+        }
+        if (bn >= 0 && best < 120.f && M.nodes[bn].town < 0 && M.nodes[bn].poi < 0) {
+            M.nodes[bn].poi = int(p);
+            M.nodes[bn].type = Q.type;
+            Q.node = bn;
+            Q.y = M.nodes[bn].y;
+        }
+    }
+    // ---------------------------------------------------------------- biome-aware surfaces
+    // Kept separate from topology & geometry: each point selects Asphalt, Cobble, Gravel or
+    // Dirt from road class, local biome, and proximity to towns/villages.
+    for (Road& rd : M.roads) {
+        const size_t N = rd.pts.size();
+        for (size_t j = 0; j < N; ++j) {
+            RoadPt& p = rd.pts[j];
+            p.cls = uint8_t(std::clamp(rd.cls, 0, ROAD_CLASSES - 1));
+            float nearTown = 1e9f;
+            int nearRank = 0;
+            for (const Town& T : M.towns) {
+                float d = std::hypot(T.x - p.x, T.z - p.z);
+                if (d < nearTown) { nearTown = d; nearRank = T.rank; }
+            }
+            float w[BIOMES];
+            M.biomeAt(p.x, p.z, w);
+            uint8_t s = SurfAsphalt;
+            if (p.kind != 0) {
+                // bridges and tunnels stay paved (asphalt or stone)
+                s = rd.cls == RoadGravel ? SurfGravel : SurfAsphalt;
+            } else if (rd.cls == RoadPrimary) {
+                s = (nearRank >= 2 && nearTown < 90.f) ? SurfCobble : SurfAsphalt;
+            } else if (rd.cls == RoadSecondary) {
+                s = (nearTown < (nearRank >= 2 ? 95.f : 65.f)) ? SurfCobble : SurfAsphalt;
+            } else if (rd.cls == RoadLane) {
+                if (nearTown < (nearRank >= 2 ? 115.f : 70.f)) s = SurfCobble;
+                else if (w[Wetland] > 0.35f || w[Alpine] > 0.45f || w[Dunes] > 0.35f || w[Scrub] > 0.55f) s = SurfGravel;
+                else if (nearTown > 650.f && (w[Forest] + w[Boreal]) > 0.65f) s = SurfGravel;
+                else s = SurfAsphalt;
+            } else {
+                // RoadGravel: dirt in lush/forested country, gravel in rocky/alpine/arid country
+                float rocky = w[Alpine] + w[Badlands] + w[Scrub] + w[Dunes] + w[Steppe];
+                s = rocky > 0.42f ? SurfGravel : SurfDirt;
+            }
+            p.surface = s;
+        }
+        // smooth out short (< 35 m) surface flickers
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t j = 3; j + 3 < N; ++j)
+                if (rd.pts[j - 3].surface == rd.pts[j + 3].surface && rd.pts[j].surface != rd.pts[j - 3].surface)
+                    rd.pts[j].surface = rd.pts[j - 3].surface;
+        }
+    }
+
     // culverts: a stream crossing a road with no bridge runs under it, below the formation
     M.index();
     for (River& Rv : M.rivers) {
@@ -1292,8 +2124,9 @@ std::vector<RoadPt> Map::loop(float targetKm, uint32_t seed, float sx, float sz,
         else for (size_t j = rd.pts.size(); j-- > 0;) { if (!pts.empty() && j + 1 == rd.pts.size()) continue; pts.push_back(rd.pts[j]); }
         u = fwd ? rd.b : rd.a;
     }
-    // round the corners at junctions a little and resample
+    // round the corners at junctions with a width-safe minimum turning radius and resample
     chaikin(pts, 1);
+    enforceMinRadius(pts, 9.5f);
     out = resample(pts, 4.f);
     if (out.size() > 2 && std::hypot(out.front().x - out.back().x, out.front().z - out.back().z) < 1.f) out.pop_back();
     if (name) {

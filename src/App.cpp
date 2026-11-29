@@ -418,10 +418,10 @@ int App::run(int argc, char** argv) {
         else if (screen_ == Screen::Ride) {
             // a window on top: the HUD beneath must not take its clicks
             if (devicesModal_ || pauseMenu_ || layoutEdit_) ui::setInputBlocked(true);
-            if (!view3d_) drawDashboard2d();
-            else if (layoutEdit_) drawRideHud();   // Modify UI: the cards, without their inputs
-            else if (!hudHidden_) { drawRideHud(); drawRoamChoices(); }
-            if (drawerOpen_) drawEditDrawer();
+            if (!view3d_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawDashboard2d(); }
+            else if (layoutEdit_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawRideHud(); }   // Modify UI: the cards, without their inputs
+            else if (!hudHidden_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawRideHud(); drawRoamChoices(); }
+            if (drawerOpen_) { std::lock_guard<std::recursive_mutex> lk(engMu_); drawEditDrawer(); }
             if (testPanel_ && simActive()) {
                 float W = ui::screenW();
                 Rectangle r{W - 400, 140, 380, 470};
@@ -448,6 +448,7 @@ int App::run(int argc, char** argv) {
         }
     }
     if (screen_ == Screen::Ride && eng_ && eng_->elapsedS() > 60) endRide(true);  // never lose a ride on quit
+    stopEngineLoop();
     if (prof_.ftp != ftpOnOpen_) db_.addFtp({Date::today().str(), prof_.ftp, "Manual"});
     prefs_.camera = int(cam_);
     prefs_.sim = sim_->settings();
@@ -626,6 +627,7 @@ void App::startRide() {
     if (wx_.state.snow > 0.3) wx_.snowCover = 0.9;
     showRoute(eng_->route(), true);
     store::save(prof_, prefs_);
+    if (!std::getenv("CORERAY_SHOT")) startEngineLoop();
     toast(su.name, TEXT);
     if (ble_.trainer().state != LinkState::Connected && !simActive())
         toast("No trainer connected - Devices, or turn on the simulator", WARN);
@@ -634,7 +636,8 @@ void App::startRide() {
 wmap::Params App::mapParams() const {
     wmap::Params p;
     p.seed = uint32_t(std::max(1, prefs_.mapSeed));
-    p.size = 1024.f * std::clamp(prefs_.mapSizeKm, 5, 60);   // 20 -> 20.48 km: whole 20 m cells
+    int km = prefs_.mapSizeKm <= 7 ? 5 : (prefs_.mapSizeKm <= 15 ? 10 : 20);
+    p.size = 1024.f * km;      // 5 -> 5.12 km (5 m), 10 -> 10.24 km (10 m), 20 -> 20.48 km (20 m)
     p.climate = std::clamp(prefs_.mapClimate, 0, 3);
     return p;
 }
@@ -696,7 +699,42 @@ bool App::mapRoute(double km, Route& out) {
     return true;
 }
 
+void App::startEngineLoop() {
+    stopEngineLoop();
+    if (!eng_) return;
+    engineRunning_.store(true, std::memory_order_release);
+    engineThread_ = std::thread([this] {
+        using clock = std::chrono::steady_clock;
+        auto prev = clock::now();
+        while (engineRunning_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!engineRunning_.load(std::memory_order_acquire)) break;
+            auto now = clock::now();
+            double realDt = std::chrono::duration<double>(now - prev).count();
+            prev = now;
+            if (realDt <= 0.0) continue;
+            std::optional<TrainerCommand> cmd;
+            bool useSim = false;
+            {
+                std::lock_guard<std::recursive_mutex> lk(engMu_);
+                if (!eng_) break;
+                useSim = simActive();
+                TrainerInput in = currentInput(float(realDt));
+                cmd = eng_->tick(realDt, in);
+                if (cmd && useSim && sim_) sim_->command(*cmd);
+            }
+            if (cmd && !useSim) ble_.send(*cmd);
+        }
+    });
+}
+
+void App::stopEngineLoop() {
+    engineRunning_.store(false, std::memory_order_release);
+    if (engineThread_.joinable()) engineThread_.join();
+}
+
 void App::endRide(bool save) {
+    stopEngineLoop();
     if (!eng_) return;
     ble_.send(TrainerCommand::sim(0, prof_.crr, 0.5 * phys::airDensity(0) * prof_.cda));
     std::string id = dates::newId();
@@ -957,6 +995,7 @@ SceneState App::scene() {
         return s;
     }
     if (screen_ == Screen::Ride && eng_) {
+        std::lock_guard<std::recursive_mutex> lk(engMu_);
         s.dist = eng_->distance();
         s.speed = eng_->speedMps();
         s.crankAngle = crank_;
@@ -979,8 +1018,64 @@ SceneState App::scene() {
 }
 
 // ------------------------------------------------------------------ per frame
+void App::pollGamepads() {
+    for (int g = 0; g < 4; ++g) {
+        bool avail = IsGamepadAvailable(g);
+        if (avail && !padSeen_[g]) {
+            const char* nm = GetGamepadName(g);
+            toast(std::string("Controller connected: ") + (nm && *nm ? nm : "Gamepad"), GOOD);
+        } else if (!avail && padSeen_[g]) {
+            toast("Controller disconnected", WARN);
+        }
+        padSeen_[g] = avail;
+        padLTPressed_[g] = padRTPressed_[g] = false;
+        if (!avail) { padLT_[g] = padRT_[g] = false; continue; }
+        // Support analog triggers as discrete press events (mapped to LT=10 / RT=12)
+        float lt = GetGamepadAxisMovement(g, GAMEPAD_AXIS_LEFT_TRIGGER);
+        float rt = GetGamepadAxisMovement(g, GAMEPAD_AXIS_RIGHT_TRIGGER);
+        bool ltDown = lt > 0.45f;
+        bool rtDown = rt > 0.45f;
+        padLTPressed_[g] = ltDown && !padLT_[g];
+        padRTPressed_[g] = rtDown && !padRT_[g];
+        padLT_[g] = ltDown;
+        padRT_[g] = rtDown;
+    }
+}
+
+bool App::padButtonPressed(int btn) const {
+    if (btn <= 0) return false;
+    for (int g = 0; g < 4; ++g) {
+        if (!padSeen_[g]) continue;
+        if (IsGamepadButtonPressed(g, btn)) return true;
+        if (btn == GAMEPAD_BUTTON_LEFT_TRIGGER_2 && padLTPressed_[g]) return true;
+        if (btn == GAMEPAD_BUTTON_RIGHT_TRIGGER_2 && padRTPressed_[g]) return true;
+    }
+    return false;
+}
+
+int App::firstPadButtonPressed() const {
+    for (int g = 0; g < 4; ++g) {
+        if (!padSeen_[g]) continue;
+        for (int b = 1; b <= GAMEPAD_BUTTON_RIGHT_THUMB; ++b)
+            if (IsGamepadButtonPressed(g, b)) return b;
+        if (padLTPressed_[g]) return GAMEPAD_BUTTON_LEFT_TRIGGER_2;
+        if (padRTPressed_[g]) return GAMEPAD_BUTTON_RIGHT_TRIGGER_2;
+    }
+    return -1;
+}
+
+bool App::actPressed(int act, bool allowRepeat) const {
+    if (act < 0 || act >= ACT_COUNT) return false;
+    int k = prefs_.keyBind[act];
+    if (k > 0 && (IsKeyPressed(k) || (allowRepeat && IsKeyPressedRepeat(k)))) return true;
+    int p = prefs_.padBind[act];
+    if (p > 0 && padButtonPressed(p)) return true;
+    return false;
+}
+
 void App::frameUpdate(float dt) {
     animTime_ += dt;
+    pollGamepads();
     Link t = ble_.trainer(), h = ble_.hrm();
     if (t.state == LinkState::Connected && t.id != prefs_.trainerId) {
         prefs_.trainerId = t.id; prefs_.trainerName = t.name;
@@ -1004,6 +1099,7 @@ void App::frameUpdate(float dt) {
         toast("Shifter connected: " + sh.name + " - virtual shifting is on", GOOD);
     }
     if (int presses = ble_.takeShifts()) {
+        std::lock_guard<std::recursive_mutex> lk(engMu_);
         if (screen_ == Screen::Ride && eng_) {
             if (!eng_->virtualShifting()) {   // a press is a clear wish to shift
                 prof_.virtualShifting = true;
@@ -1015,11 +1111,14 @@ void App::frameUpdate(float dt) {
         }
     }
     // a tick for every gear change, whatever made it (shifter, keys, buttons)
-    if (screen_ == Screen::Ride && eng_ && eng_->virtualShifting()) {
-        int g = eng_->gear();
-        if (lastGear_ > 0 && g != lastGear_) sfx::play(g > lastGear_ ? sfx::GearUp : sfx::GearDown);
-        lastGear_ = g;
-    } else lastGear_ = -1;
+    {
+        std::lock_guard<std::recursive_mutex> lk(engMu_);
+        if (screen_ == Screen::Ride && eng_ && eng_->virtualShifting()) {
+            int g = eng_->gear();
+            if (lastGear_ > 0 && g != lastGear_) sfx::play(g > lastGear_ ? sfx::GearUp : sfx::GearDown);
+            lastGear_ = g;
+        } else lastGear_ = -1;
+    }
     renderer_.setViewScale(screen_ == Screen::Explore ? exViewScale_ : 1.f);
     // world keys (everywhere except while typing)
     if (screen_ == Screen::Explore) {   // explore mode has its own keys (W is forward there)
@@ -1027,9 +1126,9 @@ void App::frameUpdate(float dt) {
         updateWorld(dt, exDist_);
         return;
     }
-    if (!anyTextActive() && screen_ != Screen::Summary && !layoutEdit_) {
-        if (IsKeyPressed(KEY_W)) cycleWeather();
-        if (IsKeyPressed(KEY_T)) cycleTime();
+    if (!anyTextActive() && screen_ != Screen::Summary && !layoutEdit_ && rebindAct_ < 0) {
+        if (actPressed(ActWeather)) cycleWeather();
+        if (actPressed(ActTime)) cycleTime();
         if (IsKeyPressed(KEY_M)) {
             prefs_.sound = !prefs_.sound;
             sfx::setMuted(!prefs_.sound);
@@ -1045,11 +1144,14 @@ void App::frameUpdate(float dt) {
         return;
     }
 
+    std::lock_guard<std::recursive_mutex> engLk(engMu_);
     handleRideKeys(dt);
-    TrainerInput in = currentInput(dt);
-    if (auto cmd = eng_->tick(dt, in)) {
-        if (simActive()) sim_->command(*cmd);
-        else ble_.send(*cmd);
+    if (!engineRunning_.load(std::memory_order_acquire)) {
+        TrainerInput in = currentInput(dt);
+        if (auto cmd = eng_->tick(dt, in)) {
+            if (simActive()) sim_->command(*cmd);
+            else ble_.send(*cmd);
+        }
     }
     handleEvents();
     hrAlerts();
@@ -1178,10 +1280,10 @@ void App::handleRideKeys(float dt) {
         else if (drawerOpen_) drawerOpen_ = false;
         else { pauseMenu_ = !pauseMenu_; if (pauseMenu_) eng_->pause(); }
     }
-    if (IsKeyPressed(KEY_SPACE)) {
+    if (actPressed(ActPause)) {
         if (eng_->paused()) { eng_->resume(); pauseMenu_ = false; } else eng_->pause();
     }
-    if (IsKeyPressed(KEY_L)) eng_->lap();
+    if (actPressed(ActLap)) eng_->lap();
     if (IsKeyPressed(KEY_H)) { hrAlertsOn_ = !hrAlertsOn_; toast(hrAlertsOn_ ? "Heart-rate alerts on" : "Heart-rate alerts off"); }
     if (IsKeyPressed(KEY_E)) drawerOpen_ = !drawerOpen_;
     if (IsKeyPressed(KEY_R) && !endlessRide_) { drawerOpen_ = true; drawerTab_ = 2; }
@@ -1189,9 +1291,9 @@ void App::handleRideKeys(float dt) {
         if (simActive()) testPanel_ = !testPanel_;
         else toast("Test data needs the simulator (Devices)", WARN);
     }
-    if (IsKeyPressed(KEY_V)) view3d_ = !view3d_;
+    if (actPressed(ActView2d)) view3d_ = !view3d_;
     if (IsKeyPressed(KEY_B)) { renderer_.setGreyboxRider(!renderer_.greyboxRider()); toast(renderer_.greyboxRider() ? "Rider: greybox body" : "Rider: kitted"); }
-    if (IsKeyPressed(KEY_TAB)) hudHidden_ = !hudHidden_;
+    if (actPressed(ActHud)) hudHidden_ = !hudHidden_;
     if (IsKeyPressed(KEY_N) && map_ && course_ && course_->world() == map_.get()) {   // the minimap: zoom, or heading-up / north-up
         const bool sh = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
         static const char* Z[4] = {"600 m", "1.2 km", "2.5 km", "5 km"};
@@ -1204,14 +1306,22 @@ void App::handleRideKeys(float dt) {
     if (IsKeyPressed(KEY_F)) { prefs_.showFps = !prefs_.showFps; store::save(prof_, prefs_); }
     if (IsKeyPressed(KEY_P)) { prefs_.showPerf = !prefs_.showPerf; store::save(prof_, prefs_); }
     if (IsKeyPressed(KEY_SLASH) || IsKeyPressed(KEY_F1)) helpOpen_ = !helpOpen_;
-    if (IsKeyPressed(KEY_C)) { cam_ = CamMode((int(cam_) + 1) % int(CamMode::COUNT)); toast(std::string("Camera: ") + camModeName(cam_)); }
-    if (IsKeyPressed(KEY_LEFT_BRACKET) || IsKeyPressed(KEY_PAGE_DOWN)) eng_->shift(-1);
-    if (IsKeyPressed(KEY_RIGHT_BRACKET) || IsKeyPressed(KEY_PAGE_UP)) eng_->shift(1);
-    if (IsKeyPressed(KEY_RIGHT)) eng_->skipStep();
+    if (actPressed(ActCamera)) { cam_ = CamMode((int(cam_) + 1) % int(CamMode::COUNT)); toast(std::string("Camera: ") + camModeName(cam_)); }
+    auto doShift = [&](int delta) {
+        if (!eng_->virtualShifting()) {
+            prof_.virtualShifting = true;
+            eng_->setVirtualShifting(true);
+            store::save(prof_, prefs_);
+            toast("Virtual shifting on", TEXT);
+        }
+        eng_->shift(delta);
+    };
+    if (actPressed(ActGearDown) || IsKeyPressed(KEY_PAGE_DOWN)) doShift(-1);
+    if (actPressed(ActGearUp) || IsKeyPressed(KEY_PAGE_UP)) doShift(1);
+    if (actPressed(ActSkipStep)) eng_->skipStep();
     if (IsKeyPressed(KEY_BACKSPACE) && eng_->canUndoSector()) { eng_->undoSector(); toast("Road change undone"); }
     for (int dir : {1, -1}) {
-        int key = dir > 0 ? KEY_UP : KEY_DOWN;
-        if (!(IsKeyPressed(key) || IsKeyPressedRepeat(key))) continue;
+        if (!actPressed(dir > 0 ? ActNudgeUp : ActNudgeDown, true)) continue;
         if (shift && simActive()) {
             auto s = sim_->settings();
             if (s.powerSource == sim::PowerSource::Fixed) s.powerW += 10 * dir; else s.effortW += 10 * dir;

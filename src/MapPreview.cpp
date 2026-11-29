@@ -18,12 +18,14 @@ const float PAL[wmap::BIOMES][3] = {
     {132, 182, 86}, {62, 122, 66}, {78, 116, 94}, {184, 182, 176}, {200, 190, 122},
     {208, 180, 98}, {164, 152, 96}, {236, 210, 154}, {204, 124, 82}, {96, 146, 122},
 };
-constexpr int G = 181;                // terrain grid per side (G*G + skirt < 65536 vertices)
+constexpr int G = 241;                // terrain grid per side (241*241 + 4*2*241 = 60009 < 65536 vertices)
 constexpr float BASE = -0.035f;       // bottom of the block (model units)
 constexpr float LIFT_CASE = 0.0020f, LIFT_FILL = 0.0028f;
-const Color MAIN_FILL{255, 210, 92, 255}, MAIN_CASE{70, 62, 50, 255};
-const Color MINOR_FILL{252, 252, 250, 255}, MINOR_CASE{78, 82, 92, 255};
-const Color BRIDGE_CASE{214, 112, 52, 255}, TUNNEL_FILL{120, 124, 132, 255};
+const Color MAIN_FILL{255, 206, 82, 255}, MAIN_CASE{68, 58, 44, 255};
+const Color SEC_FILL{252, 252, 250, 255}, SEC_CASE{74, 80, 92, 255};
+const Color LANE_FILL{238, 236, 224, 255}, LANE_CASE{92, 94, 98, 255};
+const Color GRAV_FILL{214, 174, 134, 255}, GRAV_CASE{98, 76, 56, 255};
+const Color BRIDGE_CASE{224, 108, 44, 255}, TUNNEL_FILL{116, 122, 132, 255};
 }  // namespace
 
 struct MapPreview::Cpu {
@@ -31,8 +33,10 @@ struct MapPreview::Cpu {
     std::vector<float> hgrid;   // model-space top height (land or water), G x G
     MeshBuilder terrain;
     std::vector<MeshBuilder> roads;
-    struct TownM { Vector3 p; std::string name; int rank; };
+    struct TownM { Vector3 p; std::string name; int rank; float ele; };
+    struct PoiM { Vector3 p; std::string name; wmap::NodeType type; float ele; };
     std::vector<TownM> towns;
+    std::vector<PoiM> pois;
     float modelY(float h) const { return (h - href) / L * ex; }
     float heightN(float nx, float nz) const {
         float fx = std::clamp((nx + 0.5f) * (G - 1), 0.f, float(G - 1)), fz = std::clamp((nz + 0.5f) * (G - 1), 0.f, float(G - 1));
@@ -83,12 +87,24 @@ static std::shared_ptr<MapPreview::Cpu> buildCpu(std::shared_ptr<const wmap::Map
             if (s.wet > 0.3f) { r *= 0.92f; g *= 0.97f; }
             float snow = std::clamp((-0.5f - s.temp) / 2.f, 0.f, 1.f);
             r += (246 - r) * snow; g += (248 - g) * snow; b += (252 - b) * snow;
-            float sh = 0.5f + 0.62f * std::max(0.f, Vector3DotProduct(n, light));
-            float lift = 0.94f + 0.12f * std::clamp((y - 0.f) / 0.15f, 0.f, 1.f);   // higher ground a touch brighter
+            float sh = 0.46f + 0.68f * std::max(0.f, Vector3DotProduct(n, light));
+            float lift = 0.93f + 0.14f * std::clamp((y - 0.f) / 0.15f, 0.f, 1.f);   // higher ground a touch brighter
             r *= sh * lift; g *= sh * lift; b *= sh * lift;
-            if (s.water > s.h + 0.05f) {   // water: deeper is darker, a little sheen
-                float depth = std::clamp((s.water - s.h) / 12.f, 0.f, 1.f);
-                r = 104 - 40 * depth; g = 168 - 46 * depth; b = 222 - 30 * depth;
+            if (s.water > s.h + 0.05f) {   // water: bright turquoise shallows deepening to rich lake blue
+                float depth = std::clamp((s.water - s.h) / 10.f, 0.f, 1.f);
+                float shore = std::exp(-(s.water - s.h) * 0.7f);
+                r = 92 - 34 * depth + 36 * shore;
+                g = 164 - 46 * depth + 34 * shore;
+                b = 224 - 30 * depth + 16 * shore;
+            } else {
+                // Subtle topographic contour lines (every 50 m, stronger index contour every 200 m)
+                float h50 = std::fabs(std::fmod(s.h + 5000.f, 50.f) - 25.f);
+                float h200 = std::fabs(std::fmod(s.h + 5000.f, 200.f) - 100.f);
+                float slopeH = std::max(0.5f, std::hypot(Hg(i + 1, k) - Hg(i - 1, k), Hg(i, k + 1) - Hg(i, k - 1)) * C->L / (2.f * C->ex));
+                float band50 = std::max(0.f, 1.f - (25.f - h50) / std::max(1.8f, slopeH * 0.22f));
+                float band200 = std::max(0.f, 1.f - (100.f - h200) / std::max(3.2f, slopeH * 0.32f));
+                float cont = std::clamp(band50 * 0.08f + band200 * 0.13f, 0.f, 0.20f);
+                r *= (1.f - cont); g *= (1.f - cont); b *= (1.f - cont);
             }
             Color c{(unsigned char)std::clamp(int(r), 0, 255), (unsigned char)std::clamp(int(g), 0, 255), (unsigned char)std::clamp(int(b), 0, 255), 255};
             T.add({-0.5f + i * step, y, -0.5f + k * step}, n, {0, 0}, c);
@@ -157,11 +173,10 @@ static std::shared_ptr<MapPreview::Cpu> buildCpu(std::shared_ptr<const wmap::Map
         float w = std::clamp(hw / C->L * 1.6f, 0.0008f, 0.0032f);
         ribbon(P, {}, w, 0.0012f, Color{92, 156, 214, 255});
     }
-    // minor roads first, main roads drawn over them
-    for (int pass = 0; pass < 2; ++pass)
+    // roads drawn by class: gravel -> lane -> secondary -> primary on top
+    for (int clsPass = wmap::RoadGravel; clsPass >= wmap::RoadPrimary; --clsPass)
         for (const auto& R : M.roads) {
-            bool main = R.cls == 0;
-            if ((pass == 0) == main) continue;
+            if (R.cls != clsPass) continue;
             // split the road into runs of the same kind (land / tunnel / bridge)
             std::vector<Vector3> P;
             std::vector<int> dash;
@@ -169,12 +184,16 @@ static std::shared_ptr<MapPreview::Cpu> buildCpu(std::shared_ptr<const wmap::Map
             float acc = keep;
             auto flush = [&](int kind) {
                 if (P.size() >= 2) {
-                    float hw = main ? 0.0021f : 0.0014f;
+                    static const float HW_CLS[4] = {0.0022f, 0.0016f, 0.00125f, 0.0011f};
+                    static const Color FILL_CLS[4] = {MAIN_FILL, SEC_FILL, LANE_FILL, GRAV_FILL};
+                    static const Color CASE_CLS[4] = {MAIN_CASE, SEC_CASE, LANE_CASE, GRAV_CASE};
+                    int ci = std::clamp(R.cls, 0, 3);
+                    float hw = HW_CLS[ci];
                     if (kind == 1) {   // tunnel: a dashed grey line over the hill
-                        ribbon(P, dash, hw * 0.8f, LIFT_FILL, TUNNEL_FILL);
+                        ribbon(P, dash, hw * 0.85f, LIFT_FILL, TUNNEL_FILL);
                     } else {
-                        ribbon(P, {}, hw + 0.0010f, LIFT_CASE, kind == 2 ? BRIDGE_CASE : main ? MAIN_CASE : MINOR_CASE);
-                        ribbon(P, {}, hw, LIFT_FILL, main ? MAIN_FILL : MINOR_FILL);
+                        ribbon(P, {}, hw + (kind == 2 ? 0.0014f : 0.00095f), LIFT_CASE, kind == 2 ? BRIDGE_CASE : CASE_CLS[ci]);
+                        ribbon(P, {}, hw, LIFT_FILL, FILL_CLS[ci]);
                     }
                 }
                 P.clear();
@@ -206,7 +225,13 @@ static std::shared_ptr<MapPreview::Cpu> buildCpu(std::shared_ptr<const wmap::Map
         }
     for (const auto& t : M.towns) {
         float nx = (t.x - C->cx) / C->L, nz = (t.z - C->cz) / C->L;
-        C->towns.push_back({{nx, C->heightN(nx, nz), nz}, t.name, t.rank});
+        C->towns.push_back({{nx, C->heightN(nx, nz), nz}, t.name, t.rank, t.y});
+    }
+    // Sort major towns first so their labels take placement priority
+    std::stable_sort(C->towns.begin(), C->towns.end(), [](const auto& a, const auto& b) { return a.rank > b.rank; });
+    for (const auto& p : M.pois) {
+        float nx = (p.x - C->cx) / C->L, nz = (p.z - C->cz) / C->L;
+        C->pois.push_back({{nx, C->heightN(nx, nz), nz}, p.name, p.type, p.y});
     }
     return C;
 }
@@ -409,6 +434,16 @@ bool MapPreview::draw(Rectangle r, Spawn& spawn, float dt) {
                 DrawCube({hx, hy + s * 1.12f, hz}, s * 1.1f, s * 0.3f, s * 1.1f, Color{200, 86, 64, 255});
             }
         }
+        // POI markers on the 3D terrain (passes, viewpoints, landmarks)
+        for (const auto& p : cpu_->pois) {
+            if (p.type == wmap::NodeCrossing) continue;
+            Color pc = p.type == wmap::NodePass ? Color{56, 189, 248, 255}
+                     : p.type == wmap::NodeViewpoint ? Color{250, 204, 21, 255}
+                     : p.type == wmap::NodeLandmark ? Color{192, 132, 252, 255}
+                     : Color{251, 146, 60, 255};
+            float rad = (p.type == wmap::NodePass || p.type == wmap::NodeViewpoint ? 0.0038f : 0.0028f) * sc;
+            DrawSphere({p.p.x, p.p.y + rad * 0.9f, p.p.z}, rad, pc);
+        }
         // hover marker and the spawn pin with its direction of travel
         auto arrow = [&](const Spawn& s, Color c, float size) {
             const auto& P = map_->roads[s.road].pts;
@@ -470,23 +505,83 @@ bool MapPreview::draw(Rectangle r, Spawn& spawn, float dt) {
         }
     }
     const Rectangle pinBox{pinHead.x - 15, pinHead.y - 15, 30, pinBase.y - pinHead.y + 18};
-    // ---- town labels (projected)
+    // ---- all cities/towns/villages shown at ALL zooms (with clean de-overlap nudging), plus POIs when zoomed in
     ui::beginScissor({r.x, r.y, r.width, r.height});
+    std::vector<Rectangle> placed;
+    if (pinOn) placed.push_back(pinBox);
+    auto placePill = [&](Rectangle& pill) {
+        for (int tries = 0; tries < 6; ++tries) {
+            bool hit = false;
+            for (const auto& o : placed) {
+                if (CheckCollisionRecs(pill, o)) {
+                    pill.y = o.y - pill.height - 3.f;
+                    if (pill.y < r.y + 46.f) pill.y = o.y + o.height + 3.f;
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) break;
+        }
+        placed.push_back(pill);
+    };
     for (const auto& t : cpu_->towns) {
-        if (t.rank < 2 && cdist_ > 1.25f) continue;
         Vector3 lp = Vector3Add(t.p, {0, 0.018f, 0});
         Vector3 toP = Vector3Subtract(lp, cam_.position), fwd = Vector3Subtract(cam_.target, cam_.position);
         if (Vector3DotProduct(toP, fwd) <= 0) continue;
         Vector2 sp = GetWorldToScreenEx(lp, cam_, rtW_, rtH_);
         float sx = r.x + sp.x / rtW_ * r.width, sy = r.y + sp.y / rtH_ * r.height;
-        if (sx < r.x || sx > r.x + r.width || sy < r.y || sy > r.y + r.height) continue;
-        float fs = t.rank >= 2 ? 14.f : 12.f;
+        if (sx < r.x - 20 || sx > r.x + r.width + 20 || sy < r.y - 10 || sy > r.y + r.height + 10) continue;
+        bool major = t.rank >= 2;
+        float fs = major ? 13.5f : 11.5f;
         Vector2 m = measure(t.name, F::Small, fs);
-        Rectangle pill{sx - m.x / 2 - 8, sy - m.y - 8, m.x + 16, m.y + 6};
-        if (pinOn && CheckCollisionRecs(pill, pinBox)) pill.x = pinBox.x + pinBox.width + 4;   // step aside for the pin
-        DrawRectangleRounded({pill.x, pill.y + 1.5f, pill.width, pill.height}, 1, 8, Color{15, 23, 42, 28});
-        DrawRectangleRounded(pill, 1, 8, withAlpha(PANEL, 235));
-        text(t.name, pill.x + 8, pill.y + 3, F::Small, t.rank >= 2 ? TEXT : DIM, fs);
+        float dotW = major ? 12.f : 9.f;
+        Rectangle pill{sx - (m.x + dotW) / 2 - 7, sy - m.y - 7, m.x + dotW + 14, m.y + 5};
+        placePill(pill);
+        DrawRectangleRounded({pill.x, pill.y + 1.5f, pill.width, pill.height}, 1, 8, Color{15, 23, 42, 32});
+        DrawRectangleRounded(pill, 1, 8, withAlpha(PANEL, major ? 242 : 215));
+        DrawCircleV({pill.x + 9, pill.y + pill.height * 0.5f}, major ? 3.5f : 2.5f, major ? Color{220, 74, 56, 255} : Color{234, 150, 72, 255});
+        text(t.name, pill.x + 7 + dotW, pill.y + 2.5f, F::Small, major ? TEXT : DIM, fs);
+    }
+    // Show POI labels (mountain passes with elevation, viewpoints, landmarks, hamlets) when zoomed in
+    if (cdist_ < 1.55f) {
+        for (const auto& p : cpu_->pois) {
+            if (p.type == wmap::NodeCrossing) continue;
+            if (p.type == wmap::NodeHamlet && cdist_ > 1.05f) continue;
+            Vector3 lp = Vector3Add(p.p, {0, 0.014f, 0});
+            Vector3 toP = Vector3Subtract(lp, cam_.position), fwd = Vector3Subtract(cam_.target, cam_.position);
+            if (Vector3DotProduct(toP, fwd) <= 0) continue;
+            Vector2 sp = GetWorldToScreenEx(lp, cam_, rtW_, rtH_);
+            float sx = r.x + sp.x / rtW_ * r.width, sy = r.y + sp.y / rtH_ * r.height;
+            if (sx < r.x || sx > r.x + r.width || sy < r.y + 42 || sy > r.y + r.height - 10) continue;
+            std::string lbl = p.name;
+            if (p.type == wmap::NodePass || p.type == wmap::NodeViewpoint)
+                lbl += " (" + std::to_string(int(std::lround(p.ele))) + "m)";
+            Vector2 m = measure(lbl, F::Small, 10.5f);
+            Rectangle pill{sx - m.x / 2 - 10, sy - m.y - 6, m.x + 20, m.y + 4};
+            bool overlaps = false;
+            for (const auto& o : placed) if (CheckCollisionRecs(pill, o)) { overlaps = true; break; }
+            if (overlaps) continue;
+            placed.push_back(pill);
+            Color dot = p.type == wmap::NodePass ? Color{56, 189, 248, 255}
+                      : p.type == wmap::NodeViewpoint ? Color{250, 204, 21, 255}
+                      : p.type == wmap::NodeLandmark ? Color{192, 132, 252, 255}
+                      : Color{251, 146, 60, 255};
+            DrawRectangleRounded(pill, 1, 6, withAlpha(PANEL, 200));
+            DrawCircleV({pill.x + 7, pill.y + pill.height * 0.5f}, 2.5f, dot);
+            text(lbl, pill.x + 13, pill.y + 2.f, F::Small, DIM, 10.5f);
+        }
+    }
+    // Live rotating North compass badge (bottom-left of preview card)
+    {
+        Vector2 cc{r.x + 28, r.y + r.height - 28};
+        DrawCircleV({cc.x, cc.y + 1.5f}, 17, Color{15, 23, 42, 28});
+        DrawCircleV(cc, 17, withAlpha(PANEL, 235));
+        float nx = -std::sin(cyaw_), ny = -std::cos(cyaw_);
+        Vector2 tip{cc.x + nx * 10.f, cc.y + ny * 10.f};
+        Vector2 tail{cc.x - nx * 8.f, cc.y - ny * 8.f};
+        DrawLineEx(tail, cc, 2.2f, DIM);
+        DrawLineEx(cc, tip, 2.6f, Color{220, 74, 56, 255});
+        text("N", cc.x + nx * 12.f - 3.5f, cc.y + ny * 12.f - 5.5f, F::Small, TEXT, 10.f);
     }
     // the start pin, in screen space so it stays crisp and on top of the labels
     if (pinOn) {

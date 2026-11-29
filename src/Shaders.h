@@ -464,13 +464,20 @@ vec3 meadowGreen(vec2 xz) {
     return c;
 }
 vec3 grassAlbedo(sampler2D g, vec2 xz, out float h) {
-    // the blade texture at half the frequency and blurred (mip bias): soft clumps, not grain
-    vec4 a = texture(g, xz * 0.16, 1.5);
-    float lum = dot(a.rgb, vec3(0.3, 0.55, 0.15));
-    float mean = dot(textureLod(g, vec2(0.5), 12.0).rgb, vec3(0.3, 0.55, 0.15));
-    float fadeDetail = 1.0 - smoothstep(6.0, 40.0, length(camPos.xz - xz));
-    vec3 c = meadowGreen(xz) * (1.0 + clamp(lum - mean, -0.2, 0.2) * 0.12 * fadeDetail);   // a hint of blades, not speckle
-    h = 0.35 + 0.3 * texture(g, xz * 0.16, 3.0).a;   // height for the bump: smooth
+    // Anti-tiled two-scale lookup of the grass texture (used on both terrain and road verges),
+    // with distance mip-biasing so distant hills stay calm and painterly, plus subtle macro swathes.
+    float camD = length(camPos.xz - xz);
+    float bias = smoothstep(22.0, 180.0, camD) * 2.0;
+    vec2 uv1 = xz * 0.22;
+    vec2 uv2 = mat2(0.8, -0.6, 0.6, 0.8) * (xz * 0.17) + vec2(0.37, 0.61);
+    float k = smoothstep(0.28, 0.72, vnoise(xz * 0.045));
+    vec4 a = texture(g, uv1, bias);
+    vec4 b = texture(g, uv2, bias);
+    vec4 t = mix(a, b, k);
+    // Subtle broad meadow tone variation (sunlit patches vs deeper hollows)
+    vec3 swathe = meadowGreen(xz) / vec3(0.31, 0.52, 0.14);
+    vec3 c = t.rgb * mix(vec3(1.0), swathe, 0.35);
+    h = t.a;
     return c;
 }
 
@@ -544,31 +551,31 @@ uniform int debugMode;
 // (0.5 flat, > concave hollows / valley floors / cliff feet, < convex ridges / crests)
 // uv: x = scoured ground, y = shore (0.5+ = under water)
 
-vec4 triplanar(sampler2D t, vec3 p, vec3 n, float sc) {
+vec4 triplanar(sampler2D t, vec3 p, vec3 n, float sc, float camD) {
+    float bias = smoothstep(35.0, 280.0, camD) * 2.4;
 #ifdef FAR_TERRAIN
-    // beyond ~1.7 km: the dominant projection only (one lookup instead of up to three)
+    // beyond ~1.7 km: calm painterly mountain tones with higher mip bias (zero distant static)
     vec3 an = abs(n);
-    if (an.y >= an.x && an.y >= an.z) return texture(t, vec2(p.x, p.z) * sc + 0.37);
-    return an.x > an.z ? texture(t, vec2(p.z, p.y) * sc) : texture(t, vec2(p.x, p.y) * sc + 0.71);
+    if (an.y >= an.x && an.y >= an.z) return texture(t, vec2(p.x, p.z) * sc + 0.37, bias);
+    return an.x > an.z ? texture(t, vec2(p.z, p.y) * sc, bias) : texture(t, vec2(p.x, p.y) * sc + 0.71, bias);
 #endif
     vec3 w = pow(abs(n), vec3(4.0));
     w /= (w.x + w.y + w.z);
     // strata run horizontally on the cliff faces
-    vec4 a = w.x > 0.02 ? texture(t, vec2(p.z, p.y) * sc) : vec4(0.0);
-    vec4 b = w.y > 0.02 ? texture(t, vec2(p.x, p.z) * sc + 0.37) : vec4(0.0);
-    vec4 c = w.z > 0.02 ? texture(t, vec2(p.x, p.y) * sc + 0.71) : vec4(0.0);
+    vec4 a = w.x > 0.02 ? texture(t, vec2(p.z, p.y) * sc, bias) : vec4(0.0);
+    vec4 b = w.y > 0.02 ? texture(t, vec2(p.x, p.z) * sc + 0.37, bias) : vec4(0.0);
+    vec4 c = w.z > 0.02 ? texture(t, vec2(p.x, p.y) * sc + 0.71, bias) : vec4(0.0);
     return (a * w.x + b * w.y + c * w.z) / max(w.x * step(0.02, w.x) + w.y * step(0.02, w.y) + w.z * step(0.02, w.z), 1e-3);
 }
-// anti-tiling: a second, rotated and rescaled lookup blended in by a noise mask, with the
-// variance restored around the texture's mean so the blend doesn't wash out
-vec4 untile(sampler2D t, vec2 uv, bool far) {
-    if (far) return texture(t, uv);   // past ~250 m the tiling can't be seen: one lookup
-    float k = smoothstep(0.3, 0.7, vnoise(uv * 0.21));
+// anti-tiling: rotated second lookup blended smoothly without noisy contrast amplification,
+// plus distance mip bias so distant terrain stays calm and painterly
+vec4 untile(sampler2D t, vec2 uv, bool far, float camD) {
+    float bias = smoothstep(22.0, 180.0, camD) * 2.2;
+    if (far) return texture(t, uv, bias);
+    float k = smoothstep(0.28, 0.72, vnoise(uv * 0.21));
     vec2 uv2 = mat2(0.8, -0.6, 0.6, 0.8) * uv * 0.87 + vec2(0.37, 0.61);
-    vec4 a = texture(t, uv), b = texture(t, uv2);
-    vec4 mean = textureLod(t, vec2(0.5), 12.0);
-    float w = sqrt(k * k + (1.0 - k) * (1.0 - k));
-    return clamp(mean + (mix(a, b, k) - mean) / w, 0.0, 1.0);
+    vec4 a = texture(t, uv, bias), b = texture(t, uv2, bias);
+    return mix(a, b, k);
 }
 // height-aware blend: the taller texture pokes through at transitions
 vec4 hblend(vec4 h, vec4 w) {
@@ -633,7 +640,7 @@ void main() {
     grass = mix(grass, grass * vec3(0.82, 1.03, 0.86), smoothstep(0.55, 0.85, moist) * 0.5);  // lush hollows
     float moorW = smoothstep(0.42, 0.72, alt + (patchA - 0.5) * 0.45 - curv * 0.3) * (1.0 - shoulder);
     moorW = max(moorW, smoothstep(0.78, 0.92, patchA) * 0.55 * smoothstep(0.2, 0.4, alt));   // heathy patches lower down
-    vec4 moor = moorW > 0.01 ? untile(texMoor, xz * 0.19, far) : vec4(0.0);
+    vec4 moor = moorW > 0.01 ? untile(texMoor, xz * 0.19, far, camD) : vec4(0.0);
     vec3 green = mix(grass, moor.rgb, moorW);
     float tundra = smoothstep(0.78, 1.0, alt + (n1 - 0.5) * 0.2);
     green = mix(green, vec3(dot(green, vec3(0.35))) * vec3(1.02, 1.04, 0.9), tundra * 0.5);
@@ -641,9 +648,12 @@ void main() {
 
     // ---- rock: two geologies, warped strata colour banding in the bedded one
     float geo = smoothstep(0.42, 0.6, region + (n2 - 0.5) * 0.08);
-    vec4 rockA = geo < 0.99 ? triplanar(texture1, fragPos, n0, 0.11) : vec4(0.0);
-    vec4 rockB = geo > 0.01 ? triplanar(texGranite, fragPos, n0, 0.075) : vec4(0.0);
+    vec4 rockA = geo < 0.99 ? triplanar(texture1, fragPos, n0, 0.13, camD) : vec4(0.0);
+    vec4 rockB = geo > 0.01 ? triplanar(texGranite, fragPos, n0, 0.095, camD) : vec4(0.0);
     vec4 rock = mix(rockA, rockB, geo);
+    // Calm distant mountains (Zwift-style painterly peaks without distant static)
+    vec3 rockMean = mix(textureLod(texture1, vec2(0.5), 12.0).rgb, textureLod(texGranite, vec2(0.5), 12.0).rgb, geo);
+    rock.rgb = mix(rock.rgb, rockMean, smoothstep(140.0, 520.0, camD) * 0.48);
     float band = fract(h * 0.043 + fragBand);
     vec3 strata = mix(vec3(1.07, 0.98, 0.87), vec3(0.84, 0.83, 0.86), smoothstep(0.25, 0.75, band));
     strata = mix(strata, vec3(1.15, 0.88, 0.70), smoothstep(0.86, 0.96, band) * 0.7);   // ironstone
@@ -653,15 +663,16 @@ void main() {
     rock.rgb = mix(rock.rgb, rock.rgb * vec3(0.82, 1.0, 0.68), smoothstep(0.55, 0.3, slope) * moist * 0.5);   // moss on the gentler rock
 
     // ---- loose ground: bare earth, and scree collecting under the cliffs
-    vec4 soil = untile(texSoil, xz * 0.25, far);
+    vec4 soil = untile(texSoil, xz * 0.28, far, camD);
     float screeAmt = smoothstep(0.12, 0.26, slope) * (1.0 - smoothstep(0.48, 0.62, slope))
                    * clamp(curv * 2.4 + (n2 - 0.5) * 0.7 + scour * 0.4 + alt * 0.4 - 0.05, 0.0, 1.0) * (1.0 - shoulder);
-    vec4 scree = screeAmt > 0.01 ? untile(texScree, xz * 0.17, far) : vec4(0.0);
+    vec4 scree = screeAmt > 0.01 ? untile(texScree, xz * 0.19, far, camD) : vec4(0.0);
     vec4 loose = mix(soil, scree, screeAmt);
     loose.rgb = mix(loose.rgb, loose.rgb * vec3(1.2, 0.95, 0.75), arid * 0.6);
 
-    vec4 grav = texture(texture2, xz * 0.55);
-    vec4 sand = untile(texSand, xz * 0.21, far);
+    float gBias = smoothstep(18.0, 120.0, camD) * 1.8;
+    vec4 grav = texture(texture2, xz * 0.55, gBias);
+    vec4 sand = untile(texSand, xz * 0.25, far, camD);
     // sediment: sand where it's slack, gravel bars by the current
     float gravBar = smoothstep(0.35, 0.7, vnoise(xz * 0.08) + stream * 0.4);
     vec4 sedT = mix(sand, grav * vec4(0.95, 0.95, 0.92, 1.0), gravBar * (1.0 - sandCover));
@@ -687,19 +698,22 @@ void main() {
     albedo *= 0.9 + 0.2 * tone;
 
 #ifndef FAR_TERRAIN
-    // relief from the blended height (surface-gradient bump mapping), fading with distance
-    float bumpAmt = (1.0 - smoothstep(20.0, 100.0, camD)) * 0.6;   // softer: fine relief read as noise
+    // relief from the blended height (surface-gradient bump mapping), fading cleanly before distance shimmer
+    float bumpAmt = (1.0 - smoothstep(12.0, 58.0, camD)) * 0.42;
     if (bumpAmt > 0.0) {
         vec3 dpdx = dFdx(fragPos), dpdy = dFdy(fragPos);
         float dhdx = dFdx(hgt), dhdy = dFdy(hgt);
         vec3 r1 = cross(dpdy, n), r2 = cross(n, dpdx);
         float det = dot(dpdx, r1);
-        if (abs(det) > 1e-8) n = normalize(n - (dhdx * r1 + dhdy * r2) / det * bumpAmt * 1.4);
+        if (abs(det) > 1e-8) n = normalize(n - (dhdx * r1 + dhdy * r2) / det * bumpAmt * 1.3);
     }
-    // gentle macro detail normal
-    float e = 0.35;
-    float hx = vnoise((xz + vec2(e, 0)) * 0.45) - n2, hz = vnoise((xz + vec2(0, e)) * 0.45) - n2;
-    n = normalize(n + vec3(-hx, 0.0, -hz) * 0.18 * (1.0 - W.y));   // gentle (it read as noise)
+    // gentle macro detail normal (only up close — prevents distant hillside grain)
+    float macroFade = 1.0 - smoothstep(10.0, 48.0, camD);
+    if (macroFade > 0.0) {
+        float e = 0.35;
+        float hx = vnoise((xz + vec2(e, 0)) * 0.45) - n2, hz = vnoise((xz + vec2(0, e)) * 0.45) - n2;
+        n = normalize(n + vec3(-hx, 0.0, -hz) * 0.14 * macroFade * (1.0 - W.y));
+    }
 #endif
 
     vec3 snow = vec3(0.90, 0.93, 0.98);
@@ -747,9 +761,12 @@ void main() {
 
 // ---------------------------------------------------------------- road
 static const char* FS_ROAD = R"(
-uniform sampler2D texture0;   // asphalt (rgb, a = height)
-uniform sampler2D texture1;   // gravel
-uniform sampler2D texture2;   // grass
+uniform sampler2D texture0;      // asphalt (rgb, a = height)
+uniform sampler2D texture1;      // gravel
+uniform sampler2D texture2;      // grass
+uniform sampler2D texAsphNorm;   // asphalt OpenGL tangent-space normal map
+uniform sampler2D texAsphORM;    // asphalt packed PBR: r = AO, g = roughness, b = height
+uniform int hasAsphPbr;
 const float ROADW = 7.2;
 void main() {
     vec3 n = normalize(fragNormal);
@@ -770,50 +787,83 @@ void main() {
     float dryR = clamp(tunR.x * 3.0, 0.0, 1.0);                // rain and snow reach a few metres in
     grassMix *= 1.0 - tunR.y;                                  // in a tunnel: gravel shoulders to the walls
 
-    // ---- asphalt
+    // ---- asphalt (PBR texture with anti-tiled rotated blend + tangent-space normal map, or procedural fallback)
     vec2 rp = vec2(across, v);
-    // aggregate at a coarser scale and slightly blurred (mip bias): calm, not a pixel-level grain
-    vec4 a1 = texture(texture0, rp / 4.6, 1.0);
-    vec4 a2 = texture(texture0, rp / 13.0 + 0.31, 0.5);
-    vec3 asph = mix(a1.rgb, a2.rgb, 0.3);
-    // calm the aggregate: pull the texture halfway to its mean (detail fades out with distance too)
-    vec3 aMean = textureLod(texture0, vec2(0.5), 12.0).rgb;
-    asph = mix(aMean, asph, mix(0.22, 0.08, smoothstep(8.0, 40.0, camD)));
-    float ah = a1.a * 0.7 + a2.a * 0.3;
     float macro = vnoise(rp * vec2(0.4, 0.08));
-    asph *= 0.93 + 0.12 * macro;
-    // repair patches: darker, smoother tar rectangles
-    // repair patches: irregular, slightly darker and smoother tar, with a sealed seam
-    float pn = vnoise(rp * vec2(0.9, 0.22) + 11.0) * 0.8 + vnoise(rp * vec2(3.0, 0.9)) * 0.2;
-    float patchA = smoothstep(0.76, 0.775, pn);
-    float seam = smoothstep(0.75, 0.76, pn) - smoothstep(0.775, 0.79, pn);
-    asph = mix(asph, mix(asph, vec3(0.075, 0.075, 0.08), 0.65), patchA);
-    asph = mix(asph, vec3(0.03), seam * 0.6);
-    // cracks: thin dark meandering lines, mostly near the edges
-    float cn = vnoise(rp * vec2(0.9, 0.35)) + 0.5 * vnoise(rp * vec2(2.4, 1.1));
-    float crack = (1.0 - smoothstep(0.0, 0.025, abs(cn - 0.75))) * smoothstep(0.35, 0.75, vnoise(rp * 0.21 + 5.0));
-    crack *= 0.35 + 0.65 * smoothstep(1.5, 3.4, abs(across));
-    asph = mix(asph, vec3(0.04), crack * (1.0 - patchA) * 0.45);
-    // tyre tracks: polished and a little darker, oil drips mid-lane
+    vec3 asph;
+    float ah = 0.5;
+    float asphRough = 0.78;
+    float asphAO = 1.0;
+    float patchA = 0.0;
+    vec3 pbrN = vec3(0.0, 0.0, 1.0);
+    if (hasAsphPbr == 1) {
+        // Two-scale rotated anti-tiling so the 3.8 m repeat never shows a visible grid
+        vec2 uv1 = rp / 3.8;
+        const mat2 rotR = mat2(0.8, -0.6, 0.6, 0.8);
+        const mat2 rotInv = mat2(0.8, 0.6, -0.6, 0.8);
+        vec2 uv2 = (rotR * rp) / 5.3 + vec2(0.37, 0.61);
+        float blendK = smoothstep(0.25, 0.75, vnoise(rp * 0.14));
+        vec4 a1 = texture(texture0, uv1);
+        vec4 a2 = texture(texture0, uv2);
+        asph = mix(a1.rgb, a2.rgb, blendK);
+        // Subtle macro tonal variation along the road
+        asph *= 0.94 + 0.12 * macro;
+        vec3 orm1 = texture(texAsphORM, uv1).rgb;
+        vec3 orm2 = texture(texAsphORM, uv2).rgb;
+        vec3 orm = mix(orm1, orm2, blendK);
+        asphAO = mix(0.65, 1.0, orm.r);
+        asphRough = clamp(orm.g, 0.25, 0.96);
+        ah = orm.b;
+        // Decode both OpenGL tangent-space normals, un-rotate the second so lighting matches
+        vec3 n1 = texture(texAsphNorm, uv1).xyz * 2.0 - 1.0;
+        vec3 n2 = texture(texAsphNorm, uv2).xyz * 2.0 - 1.0;
+        n2.xy = rotInv * n2.xy;
+        pbrN = normalize(mix(n1, n2, blendK));
+    } else {
+        vec4 a1 = texture(texture0, rp / 4.6, 1.0);
+        vec4 a2 = texture(texture0, rp / 13.0 + 0.31, 0.5);
+        asph = mix(a1.rgb, a2.rgb, 0.3);
+        vec3 aMean = textureLod(texture0, vec2(0.5), 12.0).rgb;
+        asph = mix(aMean, asph, mix(0.22, 0.08, smoothstep(8.0, 40.0, camD)));
+        ah = a1.a * 0.7 + a2.a * 0.3;
+        asph *= 0.93 + 0.12 * macro;
+        float pn = vnoise(rp * vec2(0.9, 0.22) + 11.0) * 0.8 + vnoise(rp * vec2(3.0, 0.9)) * 0.2;
+        patchA = smoothstep(0.76, 0.775, pn);
+        float seam = smoothstep(0.75, 0.76, pn) - smoothstep(0.775, 0.79, pn);
+        asph = mix(asph, mix(asph, vec3(0.075, 0.075, 0.08), 0.65), patchA);
+        asph = mix(asph, vec3(0.03), seam * 0.6);
+        float cn = vnoise(rp * vec2(0.9, 0.35)) + 0.5 * vnoise(rp * vec2(2.4, 1.1));
+        float crack = (1.0 - smoothstep(0.0, 0.025, abs(cn - 0.75))) * smoothstep(0.35, 0.75, vnoise(rp * 0.21 + 5.0));
+        crack *= 0.35 + 0.65 * smoothstep(1.5, 3.4, abs(across));
+        asph = mix(asph, vec3(0.04), crack * (1.0 - patchA) * 0.45);
+    }
+    // tyre tracks: slightly polished and darker
     float track = exp(-pow((abs(across) - 1.75) * 2.2, 2.0)) + 0.6 * exp(-pow((abs(across) - 0.75) * 2.6, 2.0));
-    asph *= 1.0 - 0.12 * clamp(track, 0.0, 1.0);
+    asph *= 1.0 - (hasAsphPbr == 1 ? 0.08 : 0.12) * clamp(track, 0.0, 1.0);
     float oil = exp(-pow((abs(across) - 1.25) * 3.5, 2.0)) * smoothstep(0.55, 0.8, vnoise(vec2(across * 2.0, v * 0.6)));
-    asph *= 1.0 - 0.25 * oil;
+    asph *= 1.0 - (hasAsphPbr == 1 ? 0.14 : 0.25) * oil;
 
-    // ---- paint: worn edge lines and centre dashes
+    // ---- paint: worn edge lines (primary + secondary), centre dashes (primary), and junction stop/give-way bars
     float aa = fwidth(across) * 1.5;
     float edgeLine = smoothstep(-aa, aa, abs(across) - (ROADW * 0.5 - 0.30)) - smoothstep(-aa, aa, abs(across) - (ROADW * 0.5 - 0.17));
     float dash = smoothstep(0.0, 0.05, fract(v / 9.0) - 0.45) * (1.0 - smoothstep(0.0, 0.05, fract(v / 9.0) - 0.93));
-    float centre = (smoothstep(-aa, aa, across + 0.06) - smoothstep(-aa, aa, across - 0.06)) * dash;
-    float wear = smoothstep(0.25, 0.7, a1.a + vnoise(rp * vec2(3.0, 0.7)) * 0.5);       // aggregate pokes through
-    float paint = clamp(edgeLine + centre, 0.0, 1.0) * wear * (1.0 - track * 0.35);
+    float centre = (smoothstep(-aa, aa, across + 0.06) - smoothstep(-aa, aa, across - 0.06)) * dash * smoothstep(0.65, 0.95, fragColor.a);
+    float wear = smoothstep(0.20, 0.72, ah + vnoise(rp * vec2(3.0, 0.7)) * 0.45);       // aggregate pokes through
+    float paint = clamp(edgeLine * smoothstep(0.25, 0.55, fragColor.a) + centre, 0.0, 1.0) * wear * (1.0 - track * 0.35);
+    // Junction stop/give-way bar: encoded with v < -50.0 (u in 0..1 across bar, v = -100 solid / -200 dashed give-way)
+    if (v < -50.0) {
+        float barMask = smoothstep(0.02, 0.08, u) * smoothstep(0.02, 0.08, 1.0 - u);
+        if (v < -150.0) barMask *= step(0.35, fract(u * 6.0));
+        paint = max(paint, barMask * wear * 0.92);
+    }
     asph = mix(asph, vec3(0.80, 0.80, 0.76) * (0.85 + 0.15 * macro), paint);
 
-    // ---- gravel shoulder + grass
-    vec4 gv = texture(texture1, fragPos.xz / 2.2, 0.75);
-    vec4 gv2 = texture(texture1, fragPos.xz / 6.5 + 0.5, 0.5);
+    // ---- gravel shoulder + grass (smooth mip bias at distance so verges never sparkle)
+    float vBias = smoothstep(10.0, 55.0, camD) * 1.6;
+    vec4 gv = texture(texture1, fragPos.xz / 2.2, 0.65 + vBias);
+    vec4 gv2 = texture(texture1, fragPos.xz / 6.5 + 0.5, 0.5 + vBias);
     vec3 gMean = textureLod(texture1, vec2(0.5), 12.0).rgb;
-    vec3 grav = mix(gMean, mix(gv.rgb, gv2.rgb, 0.3), 0.35) * (0.9 + 0.12 * vnoise(fragPos.xz * 0.5));
+    vec3 grav = mix(gMean, mix(gv.rgb, gv2.rgb, 0.3), mix(0.35, 0.12, smoothstep(12.0, 55.0, camD))) * (0.92 + 0.10 * vnoise(fragPos.xz * 0.45));
     grav = mix(grav, grav * vec3(0.55, 0.5, 0.42), smoothstep(0.1, 0.6, out1) * 0.35);  // dusty/damp away from the edge
     float gh;
     vec3 grass = grassAlbedo(texture2, fragPos.xz, gh);
@@ -822,11 +872,54 @@ void main() {
     vec3 verge = mix(grav, grass, max(grassMix, tuft * 0.5 * (1.0 - tunR.y)));
     float vh = mix(gv.a, gh, grassMix);
 
-    vec3 albedo = mix(verge, asph, onTar);
-    float hgt = mix(vh, ah, onTar);
+    // ---- biome-aware road surfaces (cobblestone, gravel, compacted dirt)
+    float wGrav = fragColor.r, wDirt = fragColor.g, wCob = fragColor.b;
+    vec3 roadSurf = asph;
+    float roadH = ah;
+    if (wCob > 0.01) {
+        vec2 cp = rp * vec2(4.2, 5.8);
+        float row = floor(cp.y);
+        vec2 cell = fract(vec2(cp.x + mod(row, 2.0) * 0.5, cp.y));
+        float seamC = smoothstep(0.06, 0.14, cell.x) * smoothstep(0.06, 0.14, 1.0 - cell.x) *
+                      smoothstep(0.08, 0.16, cell.y) * smoothstep(0.08, 0.16, 1.0 - cell.y);
+        float stoneVar = vnoise(vec2(floor(cp.x + mod(row, 2.0) * 0.5), row) * 3.17);
+        vec3 cobCol = mix(vec3(0.32, 0.30, 0.28), vec3(0.48, 0.44, 0.39), stoneVar) * (0.85 + 0.25 * gv.a);
+        cobCol = mix(vec3(0.16, 0.15, 0.14), cobCol, seamC);
+        roadSurf = mix(roadSurf, cobCol, wCob);
+        roadH = mix(roadH, seamC * 0.7 + gv.a * 0.3, wCob);
+    }
+    if (wGrav > 0.01) {
+        vec3 gRoad = mix(gMean, mix(gv.rgb, gv2.rgb, 0.35), 0.45) * vec3(1.04, 1.00, 0.94) * (0.88 + 0.18 * macro);
+        gRoad *= 1.0 - 0.14 * clamp(track, 0.0, 1.0);
+        roadSurf = mix(roadSurf, gRoad, wGrav);
+        roadH = mix(roadH, gv.a, wGrav);
+    }
+    if (wDirt > 0.01) {
+        vec3 dRoad = vec3(0.36, 0.27, 0.19) * (0.82 + 0.28 * gv.a) * (0.90 + 0.16 * macro);
+        dRoad *= 1.0 - 0.18 * clamp(track, 0.0, 1.0);
+        float midGrass = exp(-pow(across * 1.4, 2.0)) * smoothstep(0.45, 0.85, vnoise(fragPos.xz * 1.2)) * 0.45;
+        dRoad = mix(dRoad, grass, midGrass * (1.0 - tunR.y));
+        roadSurf = mix(roadSurf, dRoad, wDirt);
+        roadH = mix(roadH, mix(gv.a, gh, midGrass), wDirt);
+    }
 
-    // relief normal from the height maps (fades with distance)
-    if (camD < 45.0) {
+    vec3 albedo = mix(verge, roadSurf, onTar);
+    float hgt = mix(vh, roadH, onTar);
+
+    // relief normal: real tangent-space normal map on PBR asphalt, height bump elsewhere
+    float onAsph = onTar * clamp(1.0 - wGrav - wDirt - wCob, 0.0, 1.0);
+    if (hasAsphPbr == 1 && onAsph > 0.01 && camD < 75.0) {
+        vec3 dp1 = dFdx(fragPos), dp2 = dFdy(fragPos);
+        vec2 duv1 = dFdx(rp), duv2 = dFdy(rp);
+        vec3 dp2perp = cross(dp2, n);
+        vec3 dp1perp = cross(n, dp1);
+        vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+        vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+        float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+        float nStr = (1.0 - smoothstep(20.0, 70.0, camD)) * 0.85 * onAsph;
+        vec3 nt = normalize(vec3(pbrN.xy * nStr, max(0.2, pbrN.z)));
+        n = normalize(T * (invmax * nt.x) + B * (invmax * nt.y) + n * nt.z);
+    } else if (camD < 45.0) {
         // a soft relief from blurred heights over 6 cm (2 cm on full-res height read as grain)
         float k = (1.0 - smoothstep(8.0, 30.0, camD)) * 0.18;
         float hx = mix(texture(texture1, (fragPos.xz + vec2(0.06, 0.0)) / 2.2, 2.0).a, texture(texture0, (rp + vec2(0.06, 0.0)) / 4.6, 2.0).a, onTar);
@@ -846,14 +939,16 @@ void main() {
     float puddle = smoothstep(0.62, 0.78, vnoise(fragPos.xz * 0.28) * 0.65 + low * 0.35 + vnoise(fragPos.xz * 1.9) * 0.15)
                    * wet * (1.0 - clamp(track, 0.0, 1.0) * 0.6) * mix(1.0, 0.6, 1.0 - onTar);
     albedo *= mix(1.0, mix(0.45, 0.55, 1.0 - onTar), wet);
-    float rough = mix(mix(mix(0.82, 0.62, track), 0.55, patchA), 0.22, wet);
+    float baseRough = hasAsphPbr == 1 ? mix(asphRough, asphRough * 0.82, clamp(track, 0.0, 1.0))
+                                      : mix(mix(0.82, 0.62, track), 0.55, patchA);
+    float rough = mix(baseRough, 0.22, wet);
     rough = mix(rough, mix(0.95, 0.35, wet), (1.0 - onTar) * grassMix);
     rough = mix(rough, 0.9, (1.0 - onTar) * (1.0 - grassMix) * (1.0 - wet));
     float specA = mix(0.25 + track * 0.25, 0.9, wet);
     // the grass verge is shaded exactly like the terrain it runs into (no visible band)
     specA = mix(specA, 0.04 + wet * 0.25, (1.0 - onTar) * grassMix);
     float vergeAO = mix(0.72, 1.0, vnoise(fragPos.xz * 0.06)) * mix(0.8, 1.0, gh);
-    float aoR = mix(1.0, vergeAO, (1.0 - onTar) * grassMix);
+    float aoR = mix(mix(1.0, asphAO, onAsph), vergeAO, (1.0 - onTar) * grassMix);
     if (wetness > 0.02 && camD < 60.0) {
         vec2 rip = ripples(fragPos.xz, time) * wetness * dryR * (0.35 + puddle);
         n = normalize(n + vec3(rip.x, 0.0, rip.y));
@@ -933,9 +1028,16 @@ void main() {
 static const char* FS_FOLIAGE = R"(
 uniform int kind;    // 0 tree, 3 rock
 uniform sampler2D texture0;   // leaf atlas
+uniform sampler2D texture1;   // granite (for rocks)
+uniform sampler2D texture2;   // bedded rock (for rocks)
 uniform int bakeMode;         // impostor baking: 1 = albedo, 2 = normal (camera basis) + ao
 uniform vec3 bakeRight;
 uniform vec3 bakeBack;
+vec4 rockTriplanar(sampler2D t, vec3 p, vec3 n, float sc) {
+    vec3 w = pow(abs(n), vec3(4.0));
+    w /= max(w.x + w.y + w.z, 1e-4);
+    return texture(t, p.zy * sc) * w.x + texture(t, p.xz * sc) * w.y + texture(t, p.xy * sc) * w.z;
+}
 void main() {
     vec3 n = normalize(fragNormal);
     float v = fragVar;
@@ -944,14 +1046,45 @@ void main() {
     bool leaf = false;
     vec3 V = normalize(camPos - fragPos);
     if (kind == 3) {
-        // Zwift-style rock: clean warm grey facets with broad, soft colour shifts, darker where
-        // it meets the ground, a cap of moss on the faces that look up
-        vec3 base = mix(vec3(0.56, 0.54, 0.50), vec3(0.66, 0.60, 0.52), v);
-        base *= 0.9 + 0.18 * vnoise(fragPos.xz * 0.35 + fragPos.y * 0.3 + v * 7.0);
-        float mossy = smoothstep(0.78, 0.93, n.y + (vnoise(fragPos.xz * 1.4 + v * 3.0) - 0.5) * 0.25) * smoothstep(0.25, 0.6, v + 0.3);
-        albedo = mix(base, vec3(0.40, 0.55, 0.18), mossy * 0.6);
-        ao = mix(0.55, 1.0, fragColor.g);
-        rough = 0.85; spec = 0.08;
+        // High-fidelity rock & rockside boulders: triplanar granite/bedded-rock textures,
+        // surface-gradient bump mapping, chipped edge wear, crevice AO, lichen, moss, wetness & snow.
+        float camD = length(camPos - fragPos);
+        vec3 rp = fragPos + vec3(v * 17.3, v * 5.7, v * 11.9);
+        float geo = clamp(fragColor.b * 0.75 + (v - 0.5) * 0.4, 0.0, 1.0);
+        vec4 tGran = rockTriplanar(texture1, rp, n, 0.42);
+        vec4 tBed  = rockTriplanar(texture2, rp, n, 0.36);
+        vec4 rt = mix(tGran, tBed, geo);
+        float hgt = rt.a;
+        // surface-gradient bump from the rock texture height (fades smoothly with distance)
+        float bumpAmt = (1.0 - smoothstep(14.0, 75.0, camD)) * 0.45;
+        if (bumpAmt > 0.0) {
+            vec3 dpdx = dFdx(fragPos), dpdy = dFdy(fragPos);
+            float dhdx = dFdx(hgt), dhdy = dFdy(hgt);
+            vec3 r1 = cross(dpdy, n), r2 = cross(n, dpdx);
+            float det = dot(dpdx, r1);
+            if (abs(det) > 1e-7) n = normalize(n - sign(det) * (r1 * dhdx + r2 * dhdy) / max(abs(det), 1e-4) * bumpAmt);
+        }
+        // rock mineral tint per instance (cool slate .. warm limestone .. weathered ochre)
+        vec3 tint = mix(vec3(0.86, 0.88, 0.90), vec3(1.06, 0.98, 0.86), v);
+        vec3 base = rt.rgb * tint * (0.88 + 0.22 * vnoise(fragPos.xz * 0.45 + fragPos.y * 0.35 + v * 7.0));
+        // chipped/weathered lighter rock along sharp fracture ridges
+        float edgeWear = fragColor.r;
+        base = mix(base, base * 1.24 + vec3(0.04, 0.038, 0.035), edgeWear * 0.55);
+        // subtle lichen flecks (pale sage and rust-orange)
+        float lich = smoothstep(0.68, 0.82, vnoise(fragPos.xz * 2.8 + fragPos.y * 2.2 + v * 13.0)) * smoothstep(0.15, 0.65, n.y);
+        base = mix(base, vec3(0.46, 0.50, 0.38), lich * 0.45);
+        // moss caps on upward-facing surfaces
+        float mossy = smoothstep(0.66, 0.88, n.y + (vnoise(fragPos.xz * 1.6 + v * 3.0) - 0.5) * 0.28) * smoothstep(0.18, 0.65, v + 0.25);
+        albedo = mix(base, vec3(0.24, 0.36, 0.12), mossy * 0.68);
+        // ground-contact darkening + cavity AO
+        ao = mix(0.42, 1.0, fragColor.g) * (0.82 + 0.18 * hgt);
+        // weather response: snow settles on upward faces, rain darkens and polishes exposed stone
+        float sn = snowCover * smoothstep(0.42, 0.78, n.y + (vnoise(fragPos.xz * 1.1) - 0.5) * 0.22);
+        albedo = mix(albedo, vec3(0.76, 0.80, 0.86), sn);
+        float wet = wetness * (1.0 - sn);
+        albedo *= mix(1.0, 0.58, wet);
+        rough = mix(mix(0.84, 0.94, mossy), 0.34, wet);
+        spec = mix(0.08 + edgeWear * 0.06, 0.42, wet);
     } else if (fragColor.r < 0.25) {
         leaf = true;
         vec4 t = texture(texture0, fragUV);
@@ -1032,15 +1165,31 @@ float linDepth(float d) {
     return 2.0 * clipNF.x * clipNF.y / (clipNF.y + clipNF.x - z * (clipNF.y - clipNF.x));
 }
 float sceneLin(vec2 uv) { return texture(refrColor, uv).a; }
-// wave height field: a few octaves of moving noise
-float waveH(vec2 p) {
-    float h = vnoise(p * 0.55) * 0.5 + vnoise(p * 1.3 + 7.0) * 0.28 + vnoise(p * 3.1 + 3.0) * 0.14 + vnoise(p * 7.4) * 0.08;
-    return h;
+// Multi-directional trochoidal swells (evaluated in uniform wind-aligned basis so spatially-varying
+// river bends never shear/stretch wave phase) + fine capillary ripples.
+float waveH(vec2 p, float t, vec2 wdir) {
+    vec2 wperp = vec2(-wdir.y, wdir.x);
+    float s1 = pow(0.5 + 0.5 * sin(dot(p, wdir * 0.42 + wperp * 0.14) - t * 1.45), 1.55) * 0.32;
+    float s2 = pow(0.5 + 0.5 * sin(dot(p, wdir * 0.78 - wperp * 0.36) - t * 2.05 + 1.7), 1.55) * 0.21;
+    float s3 = pow(0.5 + 0.5 * sin(dot(p, wdir * 1.35 + wperp * 0.62) - t * 2.65 + 3.1), 1.45) * 0.13;
+    float s4 = pow(0.5 + 0.5 * sin(dot(p, -wdir * 0.52 + wperp * 0.88) - t * 1.80 + 4.8), 1.45) * 0.09;
+    float cap = vnoise(p * 1.35) * 0.14 + vnoise(p * 3.1 + 7.0) * 0.07 + vnoise(p * 6.8 + 3.0) * 0.04;
+    return s1 + s2 + s3 + s4 + cap;
 }
-vec3 waveN(vec2 p, float amp) {
+vec3 waveN(vec2 p, float t, vec2 wdir, float amp, out float crest) {
     float e = 0.08;
-    float h0 = waveH(p), hx = waveH(p + vec2(e, 0.0)), hz = waveH(p + vec2(0.0, e));
+    float h0 = waveH(p, t, wdir);
+    float hx = waveH(p + vec2(e, 0.0), t, wdir);
+    float hz = waveH(p + vec2(0.0, e), t, wdir);
+    crest = h0;
     return normalize(vec3(-(hx - h0) / e * amp, 1.0, -(hz - h0) / e * amp));
+}
+// Lacy cellular foam web (thin bright bubble ridges around open water pockets)
+float foamLace(vec2 p) {
+    vec2 w = vec2(vnoise(p * 0.65 + 2.1), vnoise(p * 0.65 + 7.4)) * 1.35;
+    float r1 = 1.0 - abs(vnoise((p + w) * 1.85) * 2.0 - 1.0);
+    float r2 = 1.0 - abs(vnoise((p - w * 0.7) * 3.9 + 5.3) * 2.0 - 1.0);
+    return clamp(pow(r1, 2.4) * 0.72 + pow(r2, 2.8) * 0.48, 0.0, 1.0);
 }
 float caustic(vec2 p, float t) {
     // two drifting warped cell patterns multiplied: bright networks like real caustics
@@ -1060,16 +1209,21 @@ void main() {
     float speed = length(flow);
     vec2 p = fragPos.xz;
     float t = time;
-    // flow mapping: two phases of ripples dragged along by the current, cross-faded
-    vec2 drift = flow * 1.1 + windVec * (0.25 + 0.1 * (1.0 - min(speed, 1.0)));
-    float ph0 = fract(t * 0.35), ph1 = fract(t * 0.35 + 0.5);
+    // Flow mapping: waves use uniform wind basis (never spatially-varying flow dir, avoiding bend shear),
+    // while two-phase flow-map advection smoothly carries ripples around every river curve.
+    float windSpd = length(windVec);
+    vec2 wdir = windSpd > 0.05 ? normalize(windVec) : vec2(0.8, 0.6);
+    vec2 drift = flow * 1.25 + windVec * (0.28 + 0.12 * (1.0 - min(speed, 1.0)));
+    float ph0 = fract(t * 0.32), ph1 = fract(t * 0.32 + 0.5);
     float wgt = abs(ph0 - 0.5) * 2.0;
     float camDist = length(camPos - fragPos);
-    float amp = (0.10 + 0.22 * min(speed, 2.0) + 0.06 * length(windVec)) / (1.0 + camDist / 150.0);
-    vec3 nA = waveN(p - drift * ph0 * 2.6, amp), nB = waveN(p - drift * ph1 * 2.6 + 11.0, amp);
+    float distAtt = 1.0 / (1.0 + camDist / 160.0);
+    float amp = (0.13 + 0.20 * min(speed, 2.2) + 0.13 * min(windSpd, 1.5)) * distAtt;
+    float cA, cB;
+    vec3 nA = waveN(p - drift * ph0 * 2.8, t, wdir, amp, cA);
+    vec3 nB = waveN(p - drift * ph1 * 2.8 + 11.0, t, wdir, amp, cB);
     vec3 n = normalize(mix(nA, nB, wgt));
-    // long swell and fine wind ripples
-    n = normalize(n + vec3(sin(p.x * 0.21 + t * 0.9) * 0.012, 0.0, cos(p.y * 0.17 - t * 0.8) * 0.012));
+    float waveCrest = mix(cA, cB, wgt);
     if (wetness > 0.0) { vec2 rp = ripples(p * 1.4, t); n = normalize(n + vec3(rp.x, 0.0, rp.y) * wetness * 2.2); }
 
     vec3 V = normalize(camPos - fragPos);
@@ -1087,10 +1241,10 @@ void main() {
         if (sl < surfLin - 0.01) {
             float along = (surfLin - sl) / cosA;          // how far in front of the water it is
             vec3 sp = fragPos - rayDir * along;
-            // ground only a hair above the waterline right at the shore is covered; anything
-            // standing up, or anything more than a few metres in front (trees, the far bank
-            // seen past a hill), hides the water
-            if (sp.y > fragPos.y + 0.35 || along > 3.0 + 6.0 * (1.0 - cosA)) discard;
+            // Lakes clip strictly at the smooth interpolated terrain contour (zero grid stair-stepping);
+            // rivers keep a small tolerance so narrow ribbons don't clip on coarse bank facets.
+            float yTol = speed < 0.05 ? 0.005 : 0.22;
+            if (sp.y > fragPos.y + yTol || along > 3.0 + 6.0 * (1.0 - cosA)) discard;
         }
     }
     float edgeA = 1.0 - smoothstep(0.78, 1.0, fragColor.r);
@@ -1103,6 +1257,7 @@ void main() {
     float path = max(bedLin - surfLin, 0.0) / cosA;              // metres travelled through water
     vec3 bedPos = fragPos + rayDir * path;
     float vDepth = max(fragPos.y - bedPos.y, 0.0);               // vertical depth at the bed
+    if (speed < 0.05) edgeA *= smoothstep(0.0, 0.14, vDepth);    // smooth anti-aliased lake waterline
     vec3 bed = texture(refrColor, ruv).rgb;
 
     // caustics on the bed (sunlit, fading with depth)
@@ -1162,15 +1317,28 @@ void main() {
     col += sunColor * ggx * fres * 0.9 * sh * step(0.0, sunDir.y);
     col += localLight(vec3(0.0), n, fragPos, V, 400.0, 1.6) * 0.6;
 
-    // foam: shallow edges and fast water, streaked along the current
-    float edgeFoam = max(smoothstep(0.7, 0.93, fragColor.r) * (1.0 - smoothstep(0.93, 1.0, fragColor.r)) * step(0.01, speed),
-                         (1.0 - smoothstep(0.0, 0.25 + 0.2 * min(speed, 2.0), path)) * 0.6);
-    vec2 fp = p - flow * t * 0.9;
-    float fn = vnoise(fp * vec2(1.6, 1.6) + vnoise(fp * 0.4) * 2.0);
-    float rapid = smoothstep(1.7, 2.6, speed) * smoothstep(0.6, 0.85, fn) * 0.7;
-    float foam = clamp(edgeFoam * smoothstep(0.3, 0.7, fn + 0.25) + rapid * 0.6, 0.0, 1.0);
-    vec3 foamCol = vec3(0.85, 0.88, 0.9) * (sunColor * max(sunDir.y, 0.0) * sh * 0.5 + skyAmb * 1.2);
-    col = mix(col, foamCol, foam * 0.75);
+    // foam: subtle directional shoreline lapping ONLY along actual lake shores (vDepth < 0.42 m),
+    // plus flow-mapped river bank foam & rapids (zero bend-shearing).
+    float foamFade = 1.0 - smoothstep(120.0, 360.0, camDist);
+    float laceA = foamLace((p - drift * ph0 * 2.8) * 0.65);
+    float laceB = foamLace((p - drift * ph1 * 2.8 + 7.3) * 0.65);
+    float lace = mix(laceA, laceB, wgt);
+    float foam = 0.0;
+    if (speed < 0.05) {
+        // Lake: delicate directional lapping foam strictly along shallow shoreline
+        float shoreZone = 1.0 - smoothstep(0.02, 0.42, vDepth);
+        float shorePhase = vDepth * 16.0 - t * (1.6 + 0.5 * min(windSpd, 1.5)) + dot(p, wdir) * 0.35 + vnoise(p * 0.35) * 3.0;
+        float lapLine = pow(0.5 + 0.5 * sin(shorePhase), 4.0) * shoreZone;
+        float fineEdge = (1.0 - smoothstep(0.0, 0.14, vDepth)) * lace * 0.45;
+        foam = clamp((lapLine * (0.35 + 0.55 * lace) * 0.55 + fineEdge) * foamFade, 0.0, 0.72);
+    } else {
+        // River: smooth flow-mapped bank foam & gentle whitewater on fast/steep stretches
+        float bankFoam = smoothstep(0.78, 0.95, fragColor.r) * (1.0 - smoothstep(0.95, 1.0, fragColor.r)) * (0.28 + 0.50 * lace) * 0.38;
+        float rapid = smoothstep(1.85, 3.2, speed) * smoothstep(0.45, 0.82, lace) * 0.45;
+        foam = clamp((bankFoam + rapid) * foamFade, 0.0, 0.72);
+    }
+    vec3 foamCol = vec3(0.90, 0.93, 0.95) * (sunColor * max(sunDir.y, 0.0) * sh * 0.55 + skyAmb * 1.25);
+    col = mix(col, foamCol, foam * 0.65);
     // the waterline itself: fade in over the first few centimetres so shores don't show an edge
     vec3 behind = texture(refrColor, suv).rgb;
     finalColor = vec4(mix(behind, applyFog(col, fragPos), edgeA), 1.0);
@@ -1216,11 +1384,11 @@ void main() {
         c += vec3(0.05, 0.06, 0.09) * band * starAmt;
     }
     float md = dot(d, moonDir);
-    if (md > 0.9985 && moonDir.y > -0.05) {
-        // disk coordinates: x across (towards the sun side), y up
+    if (md > 0.99975 && moonDir.y > -0.05) {
+        // disk coordinates: x across (towards the sun side), y up (realistic ~2 deg angular diameter)
         vec3 right = normalize(cross(moonDir, vec3(0.0, 1.0, 0.0)));
         vec3 upv = cross(right, moonDir);
-        vec2 q = vec2(dot(d - moonDir, right), dot(d - moonDir, upv)) / 0.0547;
+        vec2 q = vec2(dot(d - moonDir, right), dot(d - moonDir, upv)) / 0.0175;
         float r = length(q);
         if (r < 1.0) {
             float z = sqrt(max(0.0, 1.0 - r * r));
@@ -1230,10 +1398,10 @@ void main() {
             float lit = smoothstep(-0.08, 0.08, side * q.x + k * z);
             float maria = 0.75 + 0.25 * fbm3(q * 2.4 + 4.0);
             vec3 mc = vec3(1.0, 0.97, 0.9) * maria * (0.04 + 1.4 * lit) * (1.0 + 2.0 * night);
-            c = mix(c, mc, smoothstep(1.0, 0.95, r));
+            c = mix(c, mc, smoothstep(1.0, 0.93, r));
         }
     }
-    c += vec3(0.7, 0.75, 0.9) * pow(max(md, 0.0), 300.0) * 0.4 * moonIllum * night;
+    c += vec3(0.7, 0.75, 0.9) * pow(max(md, 0.0), 750.0) * 0.28 * moonIllum * night;
     // the sun's disk (the volumetric clouds cover it in their own pass)
     if (volClouds > 0.5) c += sunColor * smoothstep(0.99955, 0.99975, sd) * 30.0 * sunDisk;
     // clouds on a virtual plane (when the volumetric pass is off)
@@ -1243,14 +1411,17 @@ void main() {
         float n = fbm3(q) * 0.65 + fbm3(q * 3.1 + 5.0) * 0.35;
         float cov = smoothstep(1.0 - cloudCover, 1.0 - cloudCover + 0.3, n);
         cov = max(cov, smoothstep(0.75, 1.0, cloudCover) * 0.9);
-        float ns = fbm3((p + sunDir.xz * 120.0) * 0.00055) * 0.65 + fbm3((p + sunDir.xz * 120.0) * 0.00055 * 3.1 + 5.0) * 0.35;
+        vec3 clLight = mix(sunColor, vec3(0.55, 0.68, 0.98) * (0.3 + 0.7 * moonIllum), night);
+        vec3 clDir = mix(sunDir, moonDir, night);
+        float clDot = dot(d, clDir);
+        float ns = fbm3((p + clDir.xz * 120.0) * 0.00055) * 0.65 + fbm3((p + clDir.xz * 120.0) * 0.00055 * 3.1 + 5.0) * 0.35;
         float selfShadow = clamp((n - ns) * 2.5 + 0.6, 0.25, 1.0);
-        vec3 cloudCol = mix(skyHorizon * 0.7 + vec3(0.12), sunColor * 0.55 + skyZenith * 0.2, selfShadow);
-        cloudCol += sunColor * pow(max(sd, 0.0), 12.0) * 0.6 * (1.0 - cov * 0.5);
+        vec3 cloudCol = mix(skyHorizon * 0.7 + vec3(0.12) * (1.0 - night * 0.85), clLight * 0.55 + skyZenith * 0.2, selfShadow);
+        cloudCol += clLight * pow(max(clDot, 0.0), 12.0) * 0.65 * (1.0 - cov * 0.5);
         cloudCol *= 1.0 - cloudDark * 0.65;
         cloudCol += vec3(0.8, 0.85, 1.0) * flash * 1.5;
         float fade = smoothstep(0.0, 0.18, d.y);
-        c = mix(c, cloudCol, cov * fade * 0.92);
+        c = mix(c, cloudCol, clamp(cov * fade * 0.99, 0.0, 1.0));
         // sun disk only where the clouds are thin
         c += sunColor * smoothstep(0.99955, 0.99975, sd) * 30.0 * sunDisk * (1.0 - cov * 0.92);
     }

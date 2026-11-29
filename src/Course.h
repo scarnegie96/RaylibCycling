@@ -24,6 +24,9 @@ struct CoursePoint {
     float dist = 0;    // metres from start
     float grade = 0;   // fraction (0.05 = 5 %)
     uint8_t kind = 0;  // generated worlds: 0 on the land, 1 in a tunnel, 2 on a bridge
+    uint8_t cls = 1;   // wmap::RoadClass (0 primary .. 3 gravel)
+    uint8_t surface = 0; // wmap::RoadSurface (0 asphalt, 1 cobble, 2 gravel, 3 dirt)
+    float halfW = 3.6f;  // half width of the road surface (m)
 };
 
 class Course {

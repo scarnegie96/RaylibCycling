@@ -228,11 +228,19 @@ void App::roamUpdate() {
         roam_.opts = roamOptions(roam_.node, roam_.fromRoad, pathHeading(mapPath_));
         roam_.sel = roam_.opts.empty() ? 0 : roamDefault(roam_.opts);
     }
-    // the rider's pick
+    // the rider's pick (number keys or bound Turn Left / Turn Right keys & controller buttons)
     if (ahead < 1400 && roam_.opts.size() > 1 && !anyTextActive()) {
         const int keys[4] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
         for (int i = 0; i < int(roam_.opts.size()) && i < 4; ++i)
             if (IsKeyPressed(keys[i])) { roam_.sel = i; sfx::play(sfx::StepChange); }
+        if (actPressed(ActTurnLeft)) {
+            roam_.sel = (roam_.sel + int(roam_.opts.size()) - 1) % int(roam_.opts.size());
+            sfx::play(sfx::StepChange);
+        }
+        if (actPressed(ActTurnRight)) {
+            roam_.sel = (roam_.sel + 1) % int(roam_.opts.size());
+            sfx::play(sfx::StepChange);
+        }
     }
     if (ahead > 320 || roam_.opts.empty()) return;
     // commit: lay the chosen road on the end of the course

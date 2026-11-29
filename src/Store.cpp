@@ -85,6 +85,10 @@ void load(Profile& p, Prefs& pr) {
     pr.sim.pattern = sim::Pattern(std::clamp(pt, 0, 3));
     pr.sim.hrSource = sim::HrSource(std::clamp(hs, 0, 2));
     pr.sim.cadenceSource = sim::CadenceSource(std::clamp(cs, 0, 1));
+    for (int i = 0; i < ACT_COUNT; ++i) {
+        inum(("keyBind_" + std::to_string(i)).c_str(), pr.keyBind[i]);
+        inum(("padBind_" + std::to_string(i)).c_str(), pr.padBind[i]);
+    }
 }
 
 void save(const Profile& p, const Prefs& pr) {
@@ -109,6 +113,8 @@ void save(const Profile& p, const Prefs& pr) {
       << "\nshowFps=" << pr.showFps << "\nshowPerf=" << pr.showPerf
       << "\nminiMap=" << pr.miniMap << "\nminiMapNorthUp=" << pr.miniMapNorthUp << "\nminiMapZoom=" << pr.miniMapZoom
       << "\nweeklyGoalHours=" << p.weeklyGoalHours << "\nftpAuto=" << int(p.ftpAuto) << "\n";
+    for (int i = 0; i < ACT_COUNT; ++i)
+        f << "keyBind_" << i << "=" << pr.keyBind[i] << "\npadBind_" << i << "=" << pr.padBind[i] << "\n";
 }
 
 // ------------------------------------------------------------------ custom workouts

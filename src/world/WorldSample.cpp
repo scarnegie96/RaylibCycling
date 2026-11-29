@@ -112,7 +112,9 @@ Sample Map::sample(float x, float z) const {
     float base = height(x, z);
     // biome weights (warped like the landforms, so detail agrees with the shapes)
     {
-        float wx = x + 260.f * fbm(x / 900.f, z / 900.f, 3, seed + 61), wz = z + 260.f * fbm(x / 900.f + 7.f, z / 900.f, 3, seed + 62);
+        const Scale S = scaleFor(params.size, cell);
+        float wx = x + S.biomeWarp * fbm(x / S.biomeWarpLen, z / S.biomeWarpLen, 3, seed + 61);
+        float wz = z + S.biomeWarp * fbm(x / S.biomeWarpLen + 7.f, z / S.biomeWarpLen, 3, seed + 62);
         biomeAt(wx, wz, s.w);
     }
     // grid fields
@@ -217,8 +219,10 @@ Sample Map::sample(float x, float z) const {
     bool overTunnel = false;
     float rd = 1e4f, ry = 0, rd2 = 1e4f, ry2 = 0, rdF = 1e4f, ryF = 0, rdT = 1e4f, ryT = 0;   // F: the nearest stretch on the land (formation), T: in a tunnel
     int cls = -1;
+    uint8_t surf = SurfAsphalt;
+    float hwF = HW;
     {
-        struct C { float d, y; int cls, road, seg; bool form; };
+        struct C { float d, y; int cls, road, seg; uint8_t surf; bool form; };
         C cand[48];
         int nc = 0;
         int gx = int(std::floor(x / HASH)), gz = int(std::floor(z / HASH));
@@ -241,7 +245,7 @@ Sample Map::sample(float x, float z) const {
                         float tr = ((x - a.x) * ex + (z - a.z) * ez) / std::max(1e-6f, ex * ex + ez * ez);
                         if ((b.kind == 1 && tr > 0.6f) || (a.kind == 1 && tr < 0.4f)) form = false;
                     }
-                    C c{d, lerpf(a.y, b.y, t), R.cls, r.a, r.b, form};
+                    C c{d, lerpf(a.y, b.y, t), R.cls, r.a, r.b, t < 0.5f ? a.surface : b.surface, form};
                     if (nc < 48) cand[nc++] = c;
                     else {
                         int w = 0;
@@ -252,8 +256,8 @@ Sample Map::sample(float x, float z) const {
             }
         int best = -1;
         for (int q = 0; q < nc; ++q) {
-            if (cand[q].d < rd) { rd = cand[q].d; ry = cand[q].y; cls = cand[q].cls; }
-            if (cand[q].form && cand[q].d < rdF) { rdF = cand[q].d; ryF = cand[q].y; best = q; }
+            if (cand[q].d < rd) { rd = cand[q].d; ry = cand[q].y; cls = cand[q].cls; surf = cand[q].surf; }
+            if (cand[q].form && cand[q].d < rdF) { rdF = cand[q].d; ryF = cand[q].y; hwF = roadHalfWidth(cand[q].cls); best = q; }
         }
         overTunnel = rdT < rdF;
         if (overTunnel) { rdF = 1e4f; best = -1; }   // over a tunnel (past its portal): the hill stays whole
@@ -307,6 +311,8 @@ Sample Map::sample(float x, float z) const {
     s.roadY = ry;
     s.tunnel = rdT;
     s.roadCls = cls;
+    s.roadSurface = surf;
+    s.roadHalfW = cls >= 0 ? roadHalfWidth(cls) : HW;
     return s;
 }
 
@@ -345,10 +351,12 @@ bool Map::save(const std::string& path) const {
     o.vec(lakes);
     uint64_t nt = towns.size(); o.pod(nt);
     for (const Town& t : towns) { o.pod(t.x); o.pod(t.z); o.pod(t.y); o.pod(t.rank); o.str(t.name); }
+    uint64_t np = pois.size(); o.pod(np);
+    for (const Poi& p : pois) { o.pod(p.x); o.pod(p.z); o.pod(p.y); o.pod(p.type); o.pod(p.node); o.str(p.name); }
     uint64_t nrd = roads.size(); o.pod(nrd);
     for (const Road& r : roads) { o.vec(r.pts); o.pod(r.cls); o.pod(r.a); o.pod(r.b); o.pod(r.length); }
     uint64_t nn = nodes.size(); o.pod(nn);
-    for (const Node& d : nodes) { o.pod(d.x); o.pod(d.z); o.pod(d.y); o.vec(d.roads); o.pod(d.town); }
+    for (const Node& d : nodes) { o.pod(d.x); o.pod(d.z); o.pod(d.y); o.vec(d.roads); o.pod(d.town); o.pod(d.type); o.pod(d.poi); }
     o.vec(bridges);
     o.vec(tunnels);
     return bool(o.f);
@@ -374,6 +382,10 @@ bool Map::load(const std::string& path) {
     if (!i.f || nt > 100000) return false;
     towns.resize(size_t(nt));
     for (Town& t : towns) { i.pod(t.x); i.pod(t.z); i.pod(t.y); i.pod(t.rank); i.str(t.name); }
+    uint64_t np = 0; i.pod(np);
+    if (!i.f || np > 100000) return false;
+    pois.resize(size_t(np));
+    for (Poi& p : pois) { i.pod(p.x); i.pod(p.z); i.pod(p.y); i.pod(p.type); i.pod(p.node); i.str(p.name); }
     uint64_t nrd = 0; i.pod(nrd);
     if (!i.f || nrd > 10000000) return false;
     roads.resize(size_t(nrd));
@@ -381,7 +393,7 @@ bool Map::load(const std::string& path) {
     uint64_t nn = 0; i.pod(nn);
     if (!i.f || nn > 10000000) return false;
     nodes.resize(size_t(nn));
-    for (Node& d : nodes) { i.pod(d.x); i.pod(d.z); i.pod(d.y); i.vec(d.roads); i.pod(d.town); }
+    for (Node& d : nodes) { i.pod(d.x); i.pod(d.z); i.pod(d.y); i.vec(d.roads); i.pod(d.town); i.pod(d.type); i.pod(d.poi); }
     i.vec(bridges);
     i.vec(tunnels);
     if (!i.f || h.size() != size_t(n) * n || biome.size() != size_t(cn) * cn) return false;

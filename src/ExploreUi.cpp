@@ -120,10 +120,9 @@ void App::exploreFrame(float dt) {
     };
     if (IsKeyPressed(KEY_N)) { prefs_.mapSeed = std::max(1, prefs_.mapSeed + (shift ? -1 : 1)); regen("New map"); return; }
     if (IsKeyPressed(KEY_RIGHT_BRACKET) || IsKeyPressed(KEY_LEFT_BRACKET)) {
-        static const int sizes[] = {10, 20, 30, 40};
-        int i = 0;
-        while (i < 3 && sizes[i] < prefs_.mapSizeKm) ++i;
-        i = std::clamp(i + (IsKeyPressed(KEY_RIGHT_BRACKET) ? 1 : -1), 0, 3);
+        static const int sizes[] = {5, 10, 20};
+        int i = prefs_.mapSizeKm <= 7 ? 0 : (prefs_.mapSizeKm <= 15 ? 1 : 2);
+        i = std::clamp(i + (IsKeyPressed(KEY_RIGHT_BRACKET) ? 1 : -1), 0, 2);
         prefs_.mapSizeKm = sizes[i];
         regen("Size");
         return;

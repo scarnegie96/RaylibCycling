@@ -78,6 +78,72 @@ void parallelFor(int n, F&& fn) {
     for (auto& x : th) x.join();
 }
 
+// How a world's size sets the generator's scales. Worlds are compact (5 or 10 km square),
+// each a designed little region with valleys, ridges, towns and plenty of road; bigger
+// sizes still work and keep the old regional character. Everything is in real metres.
+inline float autoCell(float size) { return std::clamp(std::round(size / 1024.f), 5.f, 20.f); }
+struct Scale {
+    float size = 20480, cell = 20;
+    float k = 1;               // linear size relative to a 20 km world (clamped 0.25 .. 1)
+    bool compact = false;      // 12 km or less: a designed region, not a slice of a continent
+    float gq = 4;              // game scale on runoff (small maps: more, bigger streams)
+    float land = 1;            // wavelength scale for relief and landforms
+    float biomeWarp = 260, biomeWarpLen = 900;
+    // towns, POIs and links (road builder)
+    float townSpacing = 4200, villageSpacing = 1350, hamletSpacing = 650;
+    float passSpacing = 1400, viewSpacing = 1100, landmarkSpacing = 1000, crossingSpacing = 1100;
+    float edge = 900, maxLink = 11000;
+    float loopMin = 600, loopMax = 14000;
+    int maxTowns = 7, maxVillages = 40, maxHamlets = 10;
+    int maxPasses = 4, maxViews = 6, maxLandmarks = 8, maxCrossings = 6;
+};
+inline Scale scaleFor(float size, float cell) {
+    Scale s;
+    s.size = size;
+    s.cell = cell;
+    s.k = std::clamp(size / 20480.f, 0.25f, 1.f);
+    s.compact = size <= 12288.f;
+    const float k = s.k, sk = std::sqrt(k), area = (size / 20480.f) * (size / 20480.f);
+    s.gq = 4.f / std::pow(k, 0.75f);
+    s.land = s.compact ? 0.55f + 0.45f * (k - 0.25f) / 0.75f : 1.f;
+    s.biomeWarp = 260.f * sk;
+    s.biomeWarpLen = 900.f * sk;
+    s.townSpacing = std::max(1450.f, 4200.f * k);
+    s.villageSpacing = std::max(780.f, 1350.f * sk);
+    s.hamletSpacing = std::max(520.f, 1100.f * sk);
+    s.passSpacing = std::max(850.f, 1800.f * sk);
+    s.viewSpacing = std::max(780.f, 1600.f * sk);
+    s.landmarkSpacing = std::max(720.f, 1500.f * sk);
+    s.crossingSpacing = std::max(750.f, 1600.f * sk);
+    s.edge = std::max(240.f, 900.f * k);
+    s.maxLink = s.compact ? size * 0.48f : 11000.f * sk;
+    s.loopMin = std::max(280.f, 600.f * sk);
+    s.loopMax = std::max(3200.f, 14000.f * k);
+    if (s.compact) {
+        // Clean, purposeful density for 5 km (a5=1) and 10 km (a5=4) without tangled webs
+        const float a5 = (size / 5120.f) * (size / 5120.f);   // 1 at 5 km, 4 at 10 km
+        const float f = std::pow(a5, 0.55f);                  // 1 at 5 km, ~2.14 at 10 km
+        s.maxTowns = std::max(2, int(std::lround(2.f * f)));
+        s.maxVillages = std::max(3, int(std::lround(3.f * f)));
+        s.maxHamlets = std::max(2, int(std::lround(3.f * f)));
+        s.maxPasses = std::max(1, int(std::lround(1.5f * f)));
+        s.maxViews = std::max(2, int(std::lround(2.f * f)));
+        s.maxLandmarks = std::max(2, int(std::lround(3.f * f)));
+        s.maxCrossings = std::max(2, int(std::lround(2.f * f)));
+    } else {
+        // Large multi-region worlds (20 km+): spacious lowland town networks + scenic alpine climbs
+        const float f = std::pow(area, 0.6f);
+        s.maxTowns = std::max(4, int(std::lround(6.f * f)));
+        s.maxVillages = std::max(6, int(std::lround(10.f * f)));
+        s.maxHamlets = std::max(5, int(std::lround(8.f * f)));
+        s.maxPasses = std::max(3, int(std::lround(4.f * f)));
+        s.maxViews = std::max(3, int(std::lround(5.f * f)));
+        s.maxLandmarks = std::max(5, int(std::lround(8.f * f)));
+        s.maxCrossings = std::max(4, int(std::lround(6.f * f)));
+    }
+    return s;
+}
+
 inline int64_t ckey(int a, int b) { return (int64_t(a) << 32) ^ int64_t(uint32_t(b)); }
 constexpr float HASH = 64.f;   // spatial hash cell (m)
 

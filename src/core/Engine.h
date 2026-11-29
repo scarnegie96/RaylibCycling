@@ -197,6 +197,8 @@ public:
     double speedMps() const { return speed_; }
     double power() const { return power_; }
     double power3s() const;
+    double displayPower3s() const { return dispPower3s_; }
+    double displayAvgWkg() const { return dispAvgWkg_; }
     double cadence() const { return cadence_; }
     std::optional<double> heartRate() const { return hr_; }
     int hrZone() const;
@@ -300,6 +302,9 @@ private:
     bool shiftingActive_ = false;
     std::vector<HrZone> hrZones_;
     double npTimer_ = 0;
+    double dispPower3s_ = 0, dispPowerTimer_ = 0;
+    double dispAvgWkg_ = 0, dispWkgTimer_ = 0;
+    bool dispWkgInit_ = false;
 };
 
 std::string fmtDur(double s);

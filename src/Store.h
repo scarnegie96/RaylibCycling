@@ -8,6 +8,24 @@
 #include "core/Sim.h"
 #include "core/Workout.h"
 
+enum BindAction {
+    ActGearUp = 0,
+    ActGearDown,
+    ActCamera,
+    ActPause,
+    ActLap,
+    ActNudgeUp,
+    ActNudgeDown,
+    ActTurnLeft,
+    ActTurnRight,
+    ActWeather,
+    ActTime,
+    ActHud,
+    ActView2d,
+    ActSkipStep,
+    ACT_COUNT
+};
+
 struct Prefs {
     int quality = 2;        // 0 battery, 1 balanced, 2 high
     int renderScale = 0;    // 3D resolution: 0 auto (75 % on Retina), 1 100 %, 2 85 %, 3 75 %, 4 50 %
@@ -17,7 +35,7 @@ struct Prefs {
     int courseSeed = 7;
     int scenery = 0;        // 0: land grown around each road, 1: a generated 20 km map (wmap)
     int mapSeed = 1;        // which generated map
-    int mapSizeKm = 20;     // its size (10, 20, 30 or 40 km square)
+    int mapSizeKm = 20;     // its size (5, 10, or 20 km square)
     int mapClimate = 0;     // 0 the seed decides, 1 temperate, 2 desert, 3 cold
     int freeWorld = 0;      // free rides: 0 the endless road, 1 the generated map (start where you pick)
     std::string selRoute;
@@ -44,6 +62,14 @@ struct Prefs {
     std::string trainerId, trainerName, hrId, hrName, shifterId, shifterName;
     bool simEnabled = false;
     sim::Settings sim;
+    // Customizable keyboard (raylib KEY_*) and game controller (raylib GAMEPAD_BUTTON_*) bindings; -1 = unbound
+    int keyBind[ACT_COUNT] = {93, 91, 67, 32, 76, 265, 264, 49, 50, 87, 84, 258, 86, 262};
+    int padBind[ACT_COUNT] = {11,  9,  5, 15,  8,   1,   3,  4,  2, -1, -1,  13,  6,   7};
+    void resetBinds() {
+        static constexpr int defK[ACT_COUNT] = {93, 91, 67, 32, 76, 265, 264, 49, 50, 87, 84, 258, 86, 262};
+        static constexpr int defP[ACT_COUNT] = {11,  9,  5, 15,  8,   1,   3,  4,  2, -1, -1,  13,  6,   7};
+        for (int i = 0; i < ACT_COUNT; ++i) { keyBind[i] = defK[i]; padBind[i] = defP[i]; }
+    }
 };
 
 namespace store {

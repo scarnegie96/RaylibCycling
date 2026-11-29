@@ -63,11 +63,12 @@ static void suite(uint32_t seed, float size, int climate = 0) {
     }
     CHECK(dry == 0, "%d of %d lake cells above their lake", dry, cells);
 
-    // the same scale at any map size: road per square km, towns per square km
+    // road and town density (compact 5-10 km worlds are tuned denser than 20 km maps)
     float area = (size / 1000) * (size / 1000);
-    if (size > 9000) {
-        CHECK(M->stats.roadKm / area > 0.12f && M->stats.roadKm / area < 0.8f, "%.2f km of road per km2", M->stats.roadKm / area);
-        CHECK(M->stats.towns / area > 0.04f && M->stats.towns / area < 0.4f, "%.2f towns per km2", M->stats.towns / area);
+    if (size > 4000) {
+        CHECK(M->stats.roadKm / area > 0.35f && M->stats.roadKm / area < 6.0f, "%.2f km of road per km2", M->stats.roadKm / area);
+        CHECK(M->stats.towns / area > 0.06f && M->stats.towns / area < 1.2f, "%.2f towns per km2", M->stats.towns / area);
+        CHECK(M->pois.size() >= 6, "only %zu POIs placed", M->pois.size());
     }
     if (M->roads.empty()) { CHECK(M->towns.size() < 2, "towns but no roads"); return; }
     // roads: within the map, grades held, never through open water
@@ -75,7 +76,8 @@ static void suite(uint32_t seed, float size, int climate = 0) {
     // the land, briefly), never a wall; and the road stays on (or bridges over) the land
     int steep = 0, wall = 0, steps = 0, wet = 0, pts = 0, outside = 0, adrift = 0;
     for (const Road& rd : M->roads) {
-        float cap = rd.cls == 0 ? 0.12f : 0.15f;   // the profile caps (tunnels where the land is steeper)
+        static const float CAPS[ROAD_CLASSES] = {0.105f, 0.130f, 0.148f, 0.155f};
+        float cap = CAPS[std::clamp(rd.cls, 0, ROAD_CLASSES - 1)];   // the profile caps (tunnels where the land is steeper)
         for (size_t j = 1; j < rd.pts.size(); ++j) {
             float ds = std::hypot(rd.pts[j].x - rd.pts[j - 1].x, rd.pts[j].z - rd.pts[j - 1].z);
             if (ds < 0.5f) continue;
@@ -140,7 +142,7 @@ static void suite(uint32_t seed, float size, int climate = 0) {
     for (const Road& rd : M->roads) CHECK(rd.length > 60.f, "a %.0f m stub road", rd.length);
 
     // a loop of about the length asked for, closed, on the roads
-    float want = size > 15000 ? 30.f : 12.f;
+    float want = size > 15000 ? 30.f : (size < 7000 ? 8.f : 14.f);
     std::string name;
     auto L = M->loop(want, 7, 0, 0, &name);
     CHECK(L.size() > 10 || M->roads.size() < 3, "no loop");
@@ -165,10 +167,10 @@ static void suite(uint32_t seed, float size, int climate = 0) {
 }
 
 int main() {
-    suite(11, 8192.f);
-    suite(23, 8192.f);
-    suite(4, 20480.f);
-    suite(5, 10240.f, 2);   // a small desert map
+    suite(7, 5120.f);
+    suite(11, 5120.f);
+    suite(23, 10240.f);
+    suite(5, 10240.f, 2);   // a 10 km desert map
     std::printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
