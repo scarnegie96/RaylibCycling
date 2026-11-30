@@ -36,7 +36,9 @@ struct Prefs {
     int scenery = 0;        // 0: land grown around each road, 1: a generated 20 km map (wmap)
     int mapSeed = 1;        // which generated map
     int mapSizeKm = 20;     // its size (5, 10, or 20 km square)
-    int mapClimate = 0;     // 0 the seed decides, 1 temperate, 2 desert, 3 cold
+    int mapClimate = 0;     // wmap::ClimatePreset: 0 island mix (the seed decides), 1 temperate, 2 desert, 3 alpine, 4 mediterranean, 5 tropical
+    int mapTopology = 0;    // wmap::WorldTopology: 0 island, 1 archipelago, 2 continental
+    int mapRoute = -1;      // the curated route picked for a free ride on a generated world (-1: free roam)
     int freeWorld = 0;      // free rides: 0 the endless road, 1 the generated map (start where you pick)
     std::string selRoute;
     std::string hudLayout;  // moved / resized ride HUD widgets (hud::Layout::save)
@@ -50,9 +52,9 @@ struct Prefs {
     std::string place = "Greenwich, England";
     bool wildlife = true, lanterns = true, sound = true;
     // appearance
-    int theme = 0;        // ui::Theme: 0 light, 1 dark, 2 midnight, 3 sand
-    int accent = 0;       // ui::ACCENTS index
-    int hudStyle = 0;     // ui::HudStyle: 0 match theme, 1 light glass, 2 dark glass, 3 day / night
+    int theme = 0;        // unused: themes were removed (kept so old prefs files still load)
+    int accent = 0;       // unused: the accent is always green (kept so old prefs files still load)
+    int hudStyle = 0;     // ui::HudStyle: 0 / 1 light glass, 2 dark glass, 3 day / night
     int uiSize = 110;     // % on top of the screen-size auto scale (menus)
     int hudSize = 130;    // % for the ride HUD
     bool showFps = false, showPerf = false;   // in-ride FPS counter (F) and frame-time panel (P)
@@ -94,6 +96,7 @@ struct SavedWorld {
     std::string id, name, savedAt;
     uint32_t seed = 1;
     int sizeKm = 20, climate = 0;
+    int topology = 2;                            // wmap::WorldTopology (worlds saved before islands were landlocked)
     float cell = 20, erosion = 1, aridity = 0;   // generator inputs that are fixed in the app today
     bool roads = true;
     int generator = 0;                           // wmap::VERSION it was made with

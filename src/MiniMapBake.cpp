@@ -171,6 +171,11 @@ std::shared_ptr<MiniMap::Bake> miniMapBake(const wmap::Map& M, int maxRes) {
                 int id = lakeAt(gi + (q & 1), gk + (q >> 1));
                 if (id >= 0 && id < int(M.lakes.size()) && M.lakes[id].level > level) { level = M.lakes[id].level; playa = M.lakes[id].playa; }
             }
+            // the open sea of island worlds
+            if (M.hasOcean && h < M.seaLevel && M.seaLevel > level) {
+                float wx = M.x0 + (i + 0.5f) * mpp, wz = M.z0 + (k + 0.5f) * mpp;
+                if (M.isOcean(wx, wz)) { level = M.seaLevel; playa = false; }
+            }
             float depth = level - h;
             bool wet = depth > 0.05f;
             if (wet) {

@@ -1,6 +1,7 @@
 #pragma once
 // SQLite store with CoreKick's schema (rides / routes / events / ftp_history / meta),
 // so CoreKick's history can be imported wholesale and rows stay interchangeable.
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -41,6 +42,13 @@ public:
     std::optional<Event> event(const std::string& id);
     void saveEvent(const Event& e);
     void deleteEvent(const std::string& id);
+
+    // generated worlds' segments and curated routes (world key: seed, size, climate, land, generator)
+    void addSegmentEffort(const std::string& worldKey, uint32_t segmentId, const std::string& rideId, const std::string& at, double timeS, double avgW);
+    std::optional<double> bestSegmentTime(const std::string& worldKey, uint32_t segmentId);
+    int segmentEffortCount(const std::string& worldKey, uint32_t segmentId);
+    void addRouteDone(const std::string& worldKey, uint32_t routeId, const std::string& rideId, const std::string& at);
+    bool routeDone(const std::string& worldKey, uint32_t routeId);
 
     // FTP history
     void addFtp(const FtpEntry& e);

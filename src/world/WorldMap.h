@@ -51,9 +51,29 @@ enum NodeType : uint8_t {
     NodePass,
     NodeLandmark,
     NodeCrossing,
+    NodeSummit,               // the hero climb's summit (a turnaround loop round the top)
     NODE_TYPES
 };
 const char* nodeTypeName(int t);
+
+// The shape of the land (Endless Watopia): an island ringed by ocean (the default), two or
+// three islands across shallow sounds, or the classic landlocked region.
+enum WorldTopology : uint8_t { TopoIsland = 0, TopoArchipelago = 1, TopoContinental = 2, TOPOLOGIES = 3 };
+const char* topologyName(int t);
+// Climate presets. The first four keep the numbering of the original presets (saved worlds and
+// prefs carry the number): 0 lets the seed decide, as an island mix (windward lush, leeward
+// arid, alpine peak, coast), 1 temperate, 2 desert, 3 alpine / nordic (cold), then two new ones.
+enum ClimatePreset : uint8_t {
+    ClimateIslandMix = 0,
+    ClimateTemperate = 1,
+    ClimateDesert = 2,
+    ClimateAlpineNordic = 3,
+    ClimateMediterranean = 4,
+    ClimateTropical = 5,
+    CLIMATES = 6
+};
+const char* climateName(int c);
+constexpr float SEA_LEVEL = 0.f;
 
 struct Params {
     uint32_t seed = 1;
@@ -62,7 +82,8 @@ struct Params {
     float erosion = 1.f;       // droplet budget scale (0 = none)
     bool roads = true;
     float aridity = 0.f;       // -1 wetter .. +1 drier than the seed's own climate
-    int climate = 0;           // 0 the seed decides, 1 temperate, 2 desert, 3 cold
+    int climate = 0;           // ClimatePreset
+    int topology = TopoIsland; // WorldTopology
 };
 
 struct RiverPt { float x, z, level, half, depth, q; };
@@ -91,12 +112,57 @@ struct Bridge {
     int road = -1, i0 = 0, i1 = 0;   // the stretch of road it carries (points i0..i1)
 };
 struct Tunnel { int road = -1, i0 = 0, i1 = 0; };
+// What a road is for (set by the staged builder; the pruners never remove protected roads)
+enum RoadFlag : uint8_t {
+    RoadProtected = 1,         // part of a designed climb / loop: never pruned as a spur
+    RoadCoastal = 2,           // the flat coastal / basin tempo ring (stage A)
+    RoadClimb = 4,             // the hero switchback ascent (stage B)
+    RoadSummitLoop = 8,        // the turnaround loop round the summit (stage B)
+    RoadGravelSector = 16,     // the white-road gravel sector (stage D)
+    RoadTempoLoop = 32,        // the flat tempo loop through the hub (stage A)
+};
 struct Road {
     std::vector<RoadPt> pts;
     int cls = RoadSecondary;   // RoadClass: 0 primary, 1 secondary, 2 lane, 3 gravel
     int a = -1, b = -1;        // graph nodes at the ends
     float length = 0;
+    uint8_t flags = 0;         // RoadFlag bits
+    uint8_t surface = SurfAsphalt;   // the edge's surface (the whole road between junctions)
     std::vector<std::pair<float, float>> cross;   // generation only: river crossings (distance along, half width)
+};
+
+// ---- the cycling layer: named timed segments and curated routes, baked into every seed
+enum SegmentKind : uint8_t { SegSprint = 0, SegKom = 1, SegGravel = 2, SegCobble = 3, SegLap = 4, SEGMENT_KINDS = 5 };
+const char* segmentKindName(int k);
+struct WorldSegment {
+    uint32_t id = 0;           // deterministic: seed + road anchors
+    SegmentKind kind = SegKom;
+    std::string name;          // "Monte Sol KOM", "Bayfront Sprint"
+    std::string category;      // "HC", "Cat 1".."Cat 4", "Sprint", "Gravel", "Cobbles"
+    std::vector<int> roads;    // ordered road ids
+    std::vector<uint8_t> fwd;  // 1: along the road a -> b
+    int startPt = 0, endPt = 0;   // point index on the first / last road
+    float lengthM = 0, gainM = 0, avgGradePct = 0, maxGradePct = 0;
+    float sx = 0, sz = 0, ex = 0, ez = 0;   // start / finish positions (gantries)
+    float sy = 0, ey = 0;
+    struct Hairpin { float distM, x, y, z, nextGradePct; int numFromTop; };
+    std::vector<Hairpin> hairpins;
+};
+enum RouteArchetype : uint8_t { RouteFlat = 0, RouteCrit = 1, RouteRolling = 2, RouteGravel = 3, RouteSummit = 4, RouteFondo = 5, ROUTE_ARCHETYPES = 6 };
+const char* routeArchetypeName(int a);
+struct WorldRoute {
+    uint32_t id = 0;
+    RouteArchetype archetype = RouteRolling;
+    std::string name;          // "Coral Bay Tempo"
+    std::string subtitle;      // "Flat coastal loop · 2 sprints"
+    std::vector<int> roads;    // ordered road ids (a road may repeat: out and back to a summit)
+    std::vector<uint8_t> fwd;
+    int startNode = -1;
+    bool isLoop = true;
+    float distanceM = 0, gainM = 0, maxGradePct = 0;
+    float asphaltFrac = 1.f;
+    float difficulty = 0;      // 1..5
+    std::vector<int> segmentIds;   // indices into Map::segments, in riding order
 };
 struct Node {
     float x = 0, z = 0, y = 0;
@@ -125,7 +191,18 @@ struct Sample {
     float w[BIOMES] = {};      // biome weights (sum 1)
 };
 
-struct GenStats { double ms[10] = {}; int droplets = 0, rivers = 0, lakes = 0, playas = 0, towns = 0, pois = 0, roads = 0, bridges = 0, tunnels = 0; float roadKm = 0, tunnelKm = 0; };
+struct GenStats {
+    double ms[10] = {};
+    int droplets = 0, rivers = 0, lakes = 0, playas = 0, towns = 0, pois = 0, roads = 0, bridges = 0, tunnels = 0;
+    float roadKm = 0, tunnelKm = 0;
+    // road engineering, measured against the natural ground before the land was formed to the roads
+    float cutFillP95 = 0, cutFillMax = 0;   // |road - natural ground| over land points (m)
+    float minRadius = 0;                    // smallest centreline radius away from junctions (m)
+    int dryViaducts = 0;                    // bridges with no water under them
+    int hairpins = 0;                       // on the hero climb
+    float heroGain = 0, heroLength = 0;     // the hero climb
+    float coastalKm = 0, gravelKm = 0;      // stage A ring, stage D sector
+};
 
 class Map {
 public:
@@ -146,6 +223,14 @@ public:
     std::vector<std::array<float, BIOMES>> biome;
     float windX = 1, windZ = 0;
     float snowLine = 2500;     // mean height of the 0 C isotherm
+    // the sea (island and archipelago worlds): every cell below seaLevel that is open to the
+    // map edge is ocean; outside the map the seabed runs on at -18 m to the horizon
+    bool hasOcean = false;
+    float seaLevel = SEA_LEVEL;
+    std::vector<uint8_t> ocean;    // n x n: 1 = sea
+    std::vector<float> coast;      // cn x cn (coarse grid): distance to the coast, + inland, - offshore (m)
+    float heroX = 0, heroZ = 0, heroH = 0;   // the hero summit (a broad dome at the top of the massif)
+    bool hasHero = false;
 
     std::vector<River> rivers;
     std::vector<Lake> lakes;
@@ -155,11 +240,20 @@ public:
     std::vector<Node> nodes;
     std::vector<Bridge> bridges;
     std::vector<Tunnel> tunnels;
+    std::vector<WorldSegment> segments;
+    std::vector<WorldRoute> routes;
     GenStats stats;
+    // generation only (not saved): the shallow sounds between islands, which roads may bridge
+    struct Strait { float ax, az, bx, bz, half; };
+    std::vector<Strait> straits;           // (direction: along the channel)
+    std::vector<uint8_t> straitMask;       // n x n: cells of the sounds
+    std::vector<std::pair<float, float>> tempoWay;   // the flat tempo loop's places, in order (hub first)
 
     // ---- queries (thread-safe once built)
     float grid(int i, int k) const { return h[size_t(k) * n + i]; }
-    float height(float x, float z) const;              // smooth (bicubic) grid height
+    float height(float x, float z) const;              // smooth (bicubic) grid height (seabed beyond the map on ocean worlds)
+    bool isOcean(float x, float z) const;              // open sea here (always beyond the edge of an ocean world)
+    float coastDistance(float x, float z) const;       // rough distance to the coast (+ inland, - offshore; 1e4 without an ocean)
     Sample sample(float x, float z) const;             // everything, with fine detail
     void biomeAt(float x, float z, float w[BIOMES]) const;
     float roadNearest(float x, float z, float& px, float& pz, float& py, int* cls = nullptr) const;
@@ -182,6 +276,6 @@ using Progress = std::function<void(const char* stage, float frac)>;
 std::shared_ptr<Map> generate(const Params& p, const Progress& progress = {});
 
 // version of the generator (cache files carry it)
-constexpr int VERSION = 16;
+constexpr int VERSION = 23;
 
 }  // namespace wmap

@@ -47,6 +47,8 @@ public:
     // free roaming on a generated map: *this is a copy of prev; the path grew (prev's path is
     // a prefix of it); the terrain field is taken over as it is (the land doesn't change)
     Box extendWorld(const Course& prev, const Route& route, const std::vector<wmap::RoadPt>& path);
+    // free roaming, a U-turn: the path was cut at fromDist and goes on another way (back)
+    Box spliceWorld(const Course& prev, const Route& route, const std::vector<wmap::RoadPt>& path, float fromDist);
 
     float length() const { return length_; }
     bool loop() const { return loop_; }

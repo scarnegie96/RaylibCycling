@@ -9,7 +9,7 @@
 
 namespace ui {
 
-// CoreKick's light, data-forward palette (the Light theme); applyTheme() swaps it
+// CoreKick's light, data-forward palette: white / green / black. The only theme.
 Color BG{243, 245, 248, 255};        // --bg
 Color PANEL{255, 255, 255, 255};     // --card
 Color PANEL2{246, 248, 251, 255};    // --card-2
@@ -28,50 +28,20 @@ Color GHOST{114, 89, 232, 255};
 Color INK{31, 36, 48, 255};  // the 3D HUD ink
 Color HOVER{238, 241, 245, 255};
 Color SIDEBAR{251, 252, 253, 255};
+const Color STRAVA_ORANGE{252, 82, 0, 255}, EXPORT_BLUE{37, 110, 235, 255}, DELETE_RED{220, 61, 67, 255};
 Color HUD_INK{31, 36, 48, 255}, HUD_MUTED{91, 100, 117, 255}, HUD_GLASS{255, 255, 255, 255}, HUD_INV{255, 255, 255, 255};
 
-const char* const THEME_NAMES[4] = {"Light", "Dark", "Midnight", "Sand"};
-const char* const ACCENT_NAMES[6] = {"Green", "Blue", "Orange", "Purple", "Pink", "Teal"};
-const Color ACCENTS[6] = {{15, 157, 88, 255}, {37, 110, 235, 255}, {232, 98, 18, 255}, {124, 78, 230, 255}, {219, 50, 122, 255}, {13, 148, 136, 255}};
-const char* const HUD_STYLE_NAMES[4] = {"Match theme", "Light glass", "Dark glass", "Day / night"};
+const char* const HUD_STYLE_NAMES[4] = {"Light glass", "Light glass", "Dark glass", "Day / night"};
 
 namespace {
-struct Pal { Color bg, panel, panel2, hi, line, text, dim, faint, hover, sidebar, ink; };
-const Pal PALS[4] = {
-    // Light
-    {{243, 245, 248, 255}, {255, 255, 255, 255}, {246, 248, 251, 255}, {234, 237, 242, 255}, {15, 23, 42, 20}, {17, 24, 39, 255},
-     {91, 100, 117, 255}, {139, 148, 165, 255}, {238, 241, 245, 255}, {251, 252, 253, 255}, {15, 23, 42, 255}},
-    // Dark
-    {{19, 21, 26, 255}, {29, 32, 39, 255}, {35, 39, 47, 255}, {46, 51, 61, 255}, {255, 255, 255, 22}, {236, 239, 244, 255},
-     {164, 171, 184, 255}, {120, 128, 142, 255}, {42, 47, 56, 255}, {23, 25, 31, 255}, {236, 240, 248, 255}},
-    // Midnight: near-black with a cool blue cast
-    {{7, 9, 15, 255}, {15, 19, 30, 255}, {20, 25, 38, 255}, {30, 37, 54, 255}, {150, 180, 255, 24}, {228, 235, 250, 255},
-     {150, 163, 190, 255}, {106, 119, 146, 255}, {26, 32, 47, 255}, {10, 13, 22, 255}, {214, 226, 255, 255}},
-    // Sand: warm paper
-    {{244, 239, 230, 255}, {255, 252, 246, 255}, {249, 244, 235, 255}, {236, 229, 216, 255}, {60, 40, 20, 24}, {40, 32, 24, 255},
-     {112, 100, 86, 255}, {152, 140, 124, 255}, {241, 234, 223, 255}, {250, 246, 239, 255}, {48, 34, 20, 255}},
-};
-int g_theme = 0;
 bool g_hudDark = false;
-Color g_inkBase{15, 23, 42, 255};
-Color g_accentDeep{11, 128, 72, 255};
+const Color g_inkBase{15, 23, 42, 255};
+const Color g_accentDeep{11, 128, 72, 255};
 }  // namespace
 
-bool themeIsDark(int t) { return t == 1 || t == 2; }
-bool themeIsDark() { return themeIsDark(g_theme); }
 bool hudIsDark() { return g_hudDark; }
 
-void applyTheme(int theme, int accent, bool hudDark) {
-    g_theme = std::clamp(theme, 0, 3);
-    const Pal& p = PALS[g_theme];
-    BG = p.bg; PANEL = p.panel; PANEL2 = p.panel2; PANEL_HI = p.hi; LINE = p.line; TEXT = p.text; DIM = p.dim; FAINT = p.faint;
-    HOVER = p.hover; SIDEBAR = p.sidebar; g_inkBase = p.ink;
-    Color a = ACCENTS[std::clamp(accent, 0, 5)];
-    if (themeIsDark(g_theme)) {  // a touch brighter so it reads on dark cards
-        a = Color{(unsigned char)std::min(255, a.r + 18), (unsigned char)std::min(255, a.g + 18), (unsigned char)std::min(255, a.b + 18), 255};
-    }
-    ACCENT = a;
-    g_accentDeep = Color{(unsigned char)(a.r * 0.8f), (unsigned char)(a.g * 0.8f), (unsigned char)(a.b * 0.8f), 255};
+void applyHud(bool hudDark) {
     g_hudDark = hudDark;
     if (hudDark) { HUD_INK = {238, 241, 247, 255}; HUD_MUTED = {160, 168, 183, 255}; HUD_GLASS = {20, 24, 32, 255}; HUD_INV = {20, 24, 32, 255}; }
     else { HUD_INK = {31, 36, 48, 255}; HUD_MUTED = {91, 100, 117, 255}; HUD_GLASS = {255, 255, 255, 255}; HUD_INV = {255, 255, 255, 255}; }
@@ -80,12 +50,10 @@ void applyTheme(int theme, int accent, bool hudDark) {
 
 Color withAlpha(Color c, unsigned char a) { return Color{c.r, c.g, c.b, a}; }
 Color ink(unsigned char a) {
-    // light ink needs a little more alpha to read as strongly as dark ink does
-    if (themeIsDark()) return withAlpha(g_inkBase, (unsigned char)std::min(255, int(a * 1.35f)));
     return withAlpha(g_inkBase, a);
 }
 Color hudInk(unsigned char a) { return withAlpha(HUD_INK, g_hudDark ? (unsigned char)std::min(255, int(a * 1.35f)) : a); }
-Color shadow(unsigned char a) { return Color{15, 23, 42, (unsigned char)(themeIsDark() ? std::min(255, a * 3) : a)}; }
+Color shadow(unsigned char a) { return Color{15, 23, 42, a}; }
 Color accentA(unsigned char a) { return withAlpha(ACCENT, a); }
 Color accentDeep() { return g_accentDeep; }
 Color hudPick(Color onLight, Color onDark) { return g_hudDark ? onDark : onLight; }
@@ -342,6 +310,18 @@ bool button(Rectangle r, const std::string& label, bool primary, bool enabled, f
     return h && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
+bool tintButton(Rectangle r, const std::string& label, Color c, bool enabled, float size) {
+    bool h = enabled && hovered(r);
+    float rr = std::min(1.f, 20.f / std::max(1.f, r.height));
+    Color deep{(unsigned char)(c.r * 0.82f), (unsigned char)(c.g * 0.82f), (unsigned char)(c.b * 0.82f), 255};
+    if (enabled) DrawRectangleRounded({r.x, r.y + 3, r.width, r.height}, rr, 8, withAlpha(c, 40));
+    DrawRectangleRounded(r, rr, 8, !enabled ? withAlpha(c, 110) : h ? deep : c);
+    float sz = size > 0 ? size : std::min(fontSize(F::Small) + 1, r.height * 0.42f);
+    textCentered(label, r, F::Small, enabled ? WHITE : Color{255, 255, 255, 200}, sz);
+    if (h) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+    return h && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
 bool chipButton(Rectangle r, const std::string& label, bool sel) {
     bool h = hovered(r);
     DrawRectangleRounded(r, 1.f, 10, sel ? ui::accentA(30) : h ? ui::ink(8) : Color{0, 0, 0, 0});
@@ -387,7 +367,7 @@ int segmented(Rectangle r, const std::vector<std::string>& items, int sel) {
         float cr = std::min(1.f, 16.f / std::max(1.f, c.height));
         if (int(i) == sel) {
             DrawRectangleRounded({c.x, c.y + 1, c.width, c.height}, cr, 8, ui::shadow(22));
-            DrawRectangleRounded(c, cr, 8, themeIsDark() ? Color{(unsigned char)std::min(255, PANEL_HI.r + 22), (unsigned char)std::min(255, PANEL_HI.g + 22), (unsigned char)std::min(255, PANEL_HI.b + 24), 255} : PANEL);
+            DrawRectangleRounded(c, cr, 8, PANEL);
         }
         textCentered(items[i], c, F::Small, int(i) == sel || h ? TEXT : DIM, std::min(fontSize(F::Small) + 1, c.height * 0.5f));
         if (h) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
@@ -532,7 +512,7 @@ void seriesChart(Rectangle r, const std::vector<float>& v, Color c, float lo, fl
     }
 }
 
-void powerChart(Rectangle r, const Samples& s, double ftp, double maxHr, int window, bool labels, bool showTarget) {
+void powerChart(Rectangle r, const Samples& s, double ftp, double maxHr, int window, bool labels, bool showTarget, unsigned char barAlpha) {
     size_t n = s.size();
     size_t start = n > size_t(window) ? n - window : 0;
     float maxP = float(std::max(ftp * 1.5, 200.0));
@@ -543,12 +523,28 @@ void powerChart(Rectangle r, const Samples& s, double ftp, double maxHr, int win
     if (labels) text("FTP", r.x + 4, fy - 16, F::Small, FAINT, 12);
     float colW = r.width / float(window);
     float off = float(window - std::min<size_t>(n, window)) * colW;
-    for (size_t i = start; i < n; ++i) {
-        float x = r.x + off + (i - start) * colW;
-        float h = std::min(1.f, s.power[i] / maxP) * r.height;
-        Color c = powerZoneColor(s.power[i], ftp);
-        c.a = 210;
-        DrawRectangleRec({x, r.y + r.height - h, std::max(1.f, colW + 0.5f), h}, c);
+    if (colW >= 1.f) {
+        for (size_t i = start; i < n; ++i) {
+            float x = r.x + off + (i - start) * colW;
+            float h = std::min(1.f, s.power[i] / maxP) * r.height;
+            Color c = powerZoneColor(s.power[i], ftp);
+            c.a = barAlpha;
+            DrawRectangleRec({x, r.y + r.height - h, colW + 0.5f, h}, c);
+        }
+    } else {
+        // several samples per pixel: one bar per column (its highest sample) so translucent bars
+        // don't stack up into solid colour
+        int cols = int(std::ceil(r.width - off));
+        for (int cx = 0; cx < cols; ++cx) {
+            size_t a = start + size_t(cx / colW), e = std::min(n, start + size_t((cx + 1) / colW));
+            if (a >= n) break;
+            float p = 0;
+            for (size_t i = a; i < std::max(e, a + 1); ++i) p = std::max(p, s.power[i]);
+            float h = std::min(1.f, p / maxP) * r.height;
+            Color c = powerZoneColor(p, ftp);
+            c.a = barAlpha;
+            DrawRectangleRec({r.x + off + cx, r.y + r.height - h, 1.f, h}, c);
+        }
     }
     auto line = [&](const std::vector<float>& v, float lo, float hi, Color c, float w) {
         Vector2 prev{-1, -1};

@@ -19,7 +19,7 @@ const unsigned char BCOL[wmap::BIOMES][3] = {
     {118, 165, 72}, {46, 104, 50}, {70, 104, 84}, {176, 176, 170}, {190, 180, 112},
     {196, 168, 84}, {150, 140, 86}, {232, 204, 146}, {192, 112, 72}, {84, 132, 112},
 };
-const char* CLIMATES[4] = {"any", "temperate", "desert", "cold"};
+const char* CLIMATES[6] = {"island mix", "temperate", "desert", "alpine", "mediterranean", "tropical"};
 
 Image miniImage(const wmap::Map& M, int px) {
     Image im = GenImageColor(px, px, BLACK);
@@ -116,7 +116,7 @@ void App::exploreFrame(float dt) {
         store::save(prof_, prefs_);
         requestMap();
         exPending_ = true;
-        toast(TextFormat("%s: map %d, %d km, %s climate - generating...", what, prefs_.mapSeed, prefs_.mapSizeKm, CLIMATES[std::clamp(prefs_.mapClimate, 0, 3)]), TEXT);
+        toast(TextFormat("%s: map %d, %d km, %s climate - generating...", what, prefs_.mapSeed, prefs_.mapSizeKm, CLIMATES[std::clamp(prefs_.mapClimate, 0, 5)]), TEXT);
     };
     if (IsKeyPressed(KEY_N)) { prefs_.mapSeed = std::max(1, prefs_.mapSeed + (shift ? -1 : 1)); regen("New map"); return; }
     if (IsKeyPressed(KEY_RIGHT_BRACKET) || IsKeyPressed(KEY_LEFT_BRACKET)) {
@@ -127,7 +127,8 @@ void App::exploreFrame(float dt) {
         regen("Size");
         return;
     }
-    if (IsKeyPressed(KEY_K)) { prefs_.mapClimate = (prefs_.mapClimate + 1) % 4; regen("Climate"); return; }
+    if (IsKeyPressed(KEY_K)) { prefs_.mapClimate = (prefs_.mapClimate + 1) % 6; regen("Climate"); return; }
+    if (IsKeyPressed(KEY_L)) { prefs_.mapTopology = (prefs_.mapTopology + 1) % 3; regen("Land"); return; }
     // weather and time of day: keys, or the panel at the bottom left
     if (IsKeyPressed(KEY_ONE)) exStepWeather(shift ? -1 : 1);
     if (IsKeyPressed(KEY_TWO)) cycleTime();
@@ -195,7 +196,7 @@ void App::drawExplore() {
     if (exPending_ || !map_ || !course_) {
         Rectangle r{W / 2 - 260, H / 2 - 40, 520, 80};
         DrawRectangleRounded(r, 0.2f, 8, {20, 22, 26, 220});
-        textCentered(TextFormat("Generating map %d  -  %d km, %s climate", prefs_.mapSeed, prefs_.mapSizeKm, CLIMATES[std::clamp(prefs_.mapClimate, 0, 3)]), r, F::Body, {235, 235, 240, 255});
+        textCentered(TextFormat("Generating map %d  -  %d km, %s climate", prefs_.mapSeed, prefs_.mapSizeKm, CLIMATES[std::clamp(prefs_.mapClimate, 0, 5)]), r, F::Body, {235, 235, 240, 255});
         return;
     }
     const wmap::Map& M = *map_;
@@ -213,7 +214,7 @@ void App::drawExplore() {
     DrawRectangleRounded(r, 0.08f, 8, {20, 22, 26, 205});
     float x = r.x + 16, y = r.y + 12;
     const Color T{236, 236, 240, 255}, D{170, 172, 180, 255};
-    text(TextFormat("Map %d  \xC2\xB7  %.0f km  \xC2\xB7  %s climate", M.params.seed, M.params.size / 1024, CLIMATES[std::clamp(M.params.climate, 0, 3)]), x, y, F::Body, T);
+    text(TextFormat("Map %d  \xC2\xB7  %.0f km  \xC2\xB7  %s climate", M.params.seed, M.params.size / 1024, CLIMATES[std::clamp(M.params.climate, 0, 5)]), x, y, F::Body, T);
     y += 28;
     text(TextFormat("%d towns  %.0f km of road  %d tunnels  %d bridges  %d rivers  %d lakes", M.stats.towns, M.stats.roadKm, M.stats.tunnels, M.stats.bridges, M.stats.rivers, M.stats.lakes), x, y, F::Small, D);
     y += 26;

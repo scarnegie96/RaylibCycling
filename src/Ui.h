@@ -10,25 +10,20 @@
 
 namespace ui {
 
-// The palette is set by applyTheme(); everything reads these.
+// The palette (CoreKick light: white / green / black); everything reads these.
 extern Color BG, PANEL, PANEL2, PANEL_HI, LINE, TEXT, DIM, FAINT, ACCENT, GOOD, WARN, BAD, HR_RED, SKY, GHOST, INK;
+// button tints
+extern const Color STRAVA_ORANGE, EXPORT_BLUE, DELETE_RED;
 extern Color HOVER, SIDEBAR;
 // the 3D ride HUD: frosted glass cards with ink on them
 extern Color HUD_INK, HUD_MUTED, HUD_GLASS, HUD_INV;
 
-// ---- themes
-enum class Theme { Light, Dark, Midnight, Sand };
-enum class HudStyle { MatchTheme, Light, Dark, DayNight };
-extern const char* const THEME_NAMES[4];
-extern const char* const ACCENT_NAMES[6];
-extern const Color ACCENTS[6];
+// ---- the ride HUD's glass (the menus have one fixed palette)
+enum class HudStyle { Light = 1, Dark = 2, DayNight = 3 };  // 0 (old "match theme") = light
 extern const char* const HUD_STYLE_NAMES[4];
-// theme + accent; hudDark picks the ride HUD's glass
-void applyTheme(int theme, int accent, bool hudDark);
-bool themeIsDark(int theme);
-bool themeIsDark();
+void applyHud(bool hudDark);
 bool hudIsDark();
-// ink over the current background at alpha a (dark ink on light themes, light ink on dark)
+// dark ink over the background at alpha a
 Color ink(unsigned char a);
 Color hudInk(unsigned char a);
 Color shadow(unsigned char a);  // always dark
@@ -79,6 +74,8 @@ void panel(Rectangle r, Color c = PANEL, float round = 0.18f);
 bool hovered(Rectangle r);
 bool clicked(Rectangle r);
 bool button(Rectangle r, const std::string& label, bool primary = false, bool enabled = true, float size = 0);
+// a filled button in its own colour (Strava orange, export blue, delete red...)
+bool tintButton(Rectangle r, const std::string& label, Color c, bool enabled = true, float size = 0);
 bool chipButton(Rectangle r, const std::string& label, bool selected);
 bool toggle(Rectangle r, const std::string& label, bool on);
 bool stepper(Rectangle r, const std::string& label, const std::string& value, int* delta, float valueW = 96);
@@ -103,7 +100,8 @@ Color hrZoneColor(int zone1, int count);
 Color gradeColor(double gradeFrac);
 
 // charts
-void powerChart(Rectangle r, const Samples& s, double ftp, double maxHr, int windowSec, bool labels = true, bool showTarget = true);
+void powerChart(Rectangle r, const Samples& s, double ftp, double maxHr, int windowSec, bool labels = true, bool showTarget = true,
+                unsigned char barAlpha = 210);
 void seriesChart(Rectangle r, const std::vector<float>& v, Color c, float lo, float hi, bool fill);
 void routeProfile(Rectangle r, const RouteProfile& route, double riderD, double ghostD, bool metric, bool showClimbs = true);
 void upcomingProfile(Rectangle r, const RouteProfile& route, double d0, double ahead, bool metric);

@@ -21,8 +21,90 @@ static std::string durLabel(int s) {
     return fmt("%.1fh", s / 3600.0);
 }
 
+// ------------------------------------------------------------------ chart detail helpers
+// a series averaged into one value per pixel column, exactly as seriesChart draws it
+static std::vector<float> columns(const std::vector<float>& v, int cols) {
+    std::vector<float> out;
+    if (v.size() < 2 || cols < 2) return out;
+    out.resize(size_t(cols));
+    for (int x = 0; x < cols; ++x) {
+        size_t a = size_t(double(x) / cols * v.size()), e = std::max(a + 1, size_t(double(x + 1) / cols * v.size()));
+        float sum = 0;
+        int n = 0;
+        for (size_t i = a; i < e && i < v.size(); ++i) { sum += v[i]; ++n; }
+        out[size_t(x)] = n ? sum / n : (x ? out[size_t(x - 1)] : v[0]);
+    }
+    return out;
+}
+
+// Peaks by topographic prominence: how far a local high stands above the lowest point between it
+// and higher ground. A ride's start or end counts as a high when the series rises into it.
+// Returns column indices, most prominent first, at least minGap columns apart.
+static std::vector<int> findPeaks(const std::vector<float>& c, float minProm, int maxN, int minGap) {
+    const int n = int(c.size());
+    struct P { int i; float prom; };
+    std::vector<P> cand;
+    for (int i = 0; i < n; ++i) {
+        bool up = i == 0 || c[i] > c[i - 1];
+        bool down = i == n - 1 || c[i] >= c[i + 1];
+        if (!up || !down || n < 2) continue;
+        float lmin = c[i], rmin = c[i];
+        for (int j = i - 1; j >= 0 && c[j] <= c[i]; --j) lmin = std::min(lmin, c[j]);
+        for (int j = i + 1; j < n && c[j] <= c[i]; ++j) rmin = std::min(rmin, c[j]);
+        float base = i == 0 ? rmin : i == n - 1 ? lmin : std::max(lmin, rmin);
+        if (c[i] - base >= minProm) cand.push_back({i, c[i] - base});
+    }
+    std::sort(cand.begin(), cand.end(), [](const P& a, const P& b) { return a.prom > b.prom; });
+    std::vector<int> out;
+    for (auto& p : cand) {
+        if (int(out.size()) >= maxN) break;
+        bool clear = true;
+        for (int o : out) if (std::abs(o - p.i) < minGap) clear = false;
+        if (clear) out.push_back(p.i);
+    }
+    return out;
+}
+
+static float niceStep(float span, int n) {
+    float raw = std::max(1e-3f, span / n), p = std::pow(10.f, std::floor(std::log10(raw))), m = raw / p;
+    return (m < 1.5f ? 1 : m < 3.5f ? 2 : m < 7.5f ? 5 : 10) * p;
+}
+
+// horizontal grid lines at round values (in display units = value * mul), labelled on the left
+static void gridY(Rectangle r, float lo, float hi, float mul, const char* f) {
+    float dlo = lo * mul, dhi = hi * mul, st = niceStep(dhi - dlo, 3);
+    for (float v = std::ceil(dlo / st) * st; v <= dhi + 1e-3f; v += st) {
+        float yy = r.y + r.height * (1 - (v / mul - lo) / (hi - lo));
+        DrawLineEx({r.x, yy}, {r.x + r.width, yy}, 1, ui::ink(12));
+        if (yy - 14 > r.y - 4 && yy < r.y + r.height - 4) text(fmt(f, v), r.x + 2, yy - 14, F::Small, FAINT, 11);
+    }
+}
+
+// a dot on the line with a small value pill above it (below when there's no room)
+static void peakLabel(Rectangle area, float px, float py, const std::string& s, Color c) {
+    DrawCircleV({px, py}, 5, PANEL);
+    DrawCircleV({px, py}, 3.2f, c);
+    Vector2 m = measure(s, F::Small, 12);
+    float lw = m.x + 12, lh = 19;
+    float lx = std::clamp(px - lw / 2, area.x, area.x + area.width - lw);
+    float ly = py - lh - 7;
+    if (ly < area.y) ly = py + 7;
+    DrawRectangleRounded({lx, ly, lw, lh}, 0.5f, 6, PANEL);
+    DrawRectangleRoundedLinesEx({lx, ly, lw, lh}, 0.5f, 6, 1, withAlpha(c, 110));
+    text(s, lx + 6, ly + (lh - m.y) / 2, F::Small, TEXT, 12);
+}
+
+static void trashIcon(Rectangle r, Color c) {
+    float cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    DrawRectangleRec({cx - 2.5f, cy - 9, 5, 2}, c);                          // handle
+    DrawRectangleRounded({cx - 7, cy - 7, 14, 2.2f}, 1, 4, c);                // lid
+    DrawRectangleRoundedLinesEx({cx - 5, cy - 3.5f, 10, 12}, 0.3f, 4, 1.6f, c);  // can
+    DrawLineEx({cx - 1.8f, cy - 0.5f}, {cx - 1.8f, cy + 5.5f}, 1.3f, c);
+    DrawLineEx({cx + 1.8f, cy - 0.5f}, {cx + 1.8f, cy + 5.5f}, 1.3f, c);
+}
+
 // ------------------------------------------------------------------ shared ride detail (Activities + post-ride summary)
-void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
+void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh, float titleIndent) {
     RideSummary& s = rec.summary;
     const Samples& sm = rec.samples;
     const bool metric = prof_.metric;
@@ -40,18 +122,19 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
         when = b;
     }
     static std::string renaming;
+    const float tx = x + titleIndent, tbw = std::min(520.f, (w - titleIndent) * 0.45f);
     if (renaming == s.id) {
-        textBox({x, y, std::min(520.f, w * 0.45f), 40}, renameBox_, false);
-        if (button({x + std::min(520.f, w * 0.45f) + 10, y + 2, 90, 36}, "Save", true) || (IsKeyPressed(KEY_ENTER) && !renameBox_.text.empty())) {
+        textBox({tx, y, tbw, 40}, renameBox_, false);
+        if (button({tx + tbw + 10, y + 2, 90, 36}, "Save", true) || (IsKeyPressed(KEY_ENTER) && !renameBox_.text.empty())) {
             s.name = renameBox_.text;
             db_.updateSummary(s);
             refreshHistory();
             renaming.clear();
         }
     } else {
-        text(s.name, x, y, F::Title, TEXT, 30);
+        text(s.name, tx, y, F::Title, TEXT, 30);
         float nw = measure(s.name, F::Title, 30).x;
-        if (button({x + nw + 14, y + 4, 34, 30}, "\xE2\x9C\x8E", false, true, 16)) { renaming = s.id; renameBox_.text = s.name; renameBox_.active = true; }
+        if (button({tx + nw + 14, y + 4, 34, 30}, "\xE2\x9C\x8E", false, true, 16)) { renaming = s.id; renameBox_.text = s.name; renameBox_.active = true; }
     }
     std::string sub = when + "  \xC2\xB7  " + rideKindName(s.kind);
     if (s.routeName && s.kind != RideKind::Route) sub += "  \xC2\xB7  " + *s.routeName;
@@ -61,6 +144,18 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
     if (s.personalBest || (fresh && newPb_)) textRight("\xE2\x98\x85 Personal best on this route", x + w, y + 10, F::Body, GOOD, 18);
     else if (s.kind == RideKind::Route && s.completed && s.routeTimeS) textRight("Route time " + fmtTime(*s.routeTimeS), x + w, y + 10, F::Body, TEXT, 18);
     y += 74;
+    // notes, under the title (saved rides only; the post-ride summary has none)
+    if (!fresh) {
+        static std::string notesFor;
+        if (notesFor != s.id) { notesFor = s.id; notesBox_.text = s.notes; }
+        textBox({x, y - 6, w - 122, 36}, notesBox_, false, "Notes (how did it feel?)");
+        if (notesBox_.text != s.notes && button({x + w - 110, y - 6, 110, 36}, "Save notes", true)) {
+            s.notes = notesBox_.text;
+            db_.updateSummary(s);
+            toast("Notes saved", GOOD);
+        }
+        y += 42;
+    }
 
     // metric grid
     struct Item { const char* l; std::string v; };
@@ -131,22 +226,58 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
     if (sm.size() > 1) {
         Samples cs = sm;
         cs.target.assign(cs.power.size(), 0.f);
-        powerChart({pc.x + 12, pc.y + 24, pc.width - 24, pc.height - 32}, cs, s.ftp > 0 ? s.ftp : prof_.ftp, prof_.maxHr, std::max(60, int(sm.size())), true, false);
+        powerChart({pc.x + 12, pc.y + 24, pc.width - 24, pc.height - 32}, cs, s.ftp > 0 ? s.ftp : prof_.ftp, prof_.maxHr, std::max(60, int(sm.size())), true, false, 128);  // bars at 50 %
     }
     float y2 = y + chH + 10, h2 = avail - chH - 10;
     Rectangle ec{x, y2, leftW / 2 - 5, h2};
     panel(ec, SUB);
     text("ELEVATION", ec.x + 12, ec.y + 6, F::Small, DIM, 12);
-    if (!sm.ele.empty()) {
+    if (sm.ele.size() > 1) {
+        const float eu = metric ? 1.f : 3.28084f;
+        const char* el = metric ? "m" : "ft";
         float lo = *std::min_element(sm.ele.begin(), sm.ele.end()), hi = *std::max_element(sm.ele.begin(), sm.ele.end());
-        seriesChart({ec.x + 12, ec.y + 24, ec.width - 24, ec.height - 32}, sm.ele, Color{91, 100, 117, 255}, lo - 5, std::max(hi, lo + 20) + 5, true);
+        std::snprintf(b, sizeof b, "High %.0f %s  \xC2\xB7  Low %.0f %s  \xC2\xB7  +%.0f %s", hi * eu, el, lo * eu, el, s.elevationGainM * eu, el);
+        textRight(b, ec.x + ec.width - 12, ec.y + 6, F::Small, TEXT, 12);
+        Rectangle cr{ec.x + 12, ec.y + 50, ec.width - 24, ec.height - 58};
+        float plo = lo - 5, phi = std::max(hi, lo + 20) + 5;
+        const Color ecol{91, 100, 117, 255};
+        gridY(cr, plo, phi, eu, "%.0f");
+        seriesChart(cr, sm.ele, ecol, plo, phi, true);
+        auto col = columns(sm.ele, int(cr.width));
+        for (int i : findPeaks(col, std::max(8.f, (hi - lo) * 0.12f), 4, std::max(40, int(cr.width / 6)))) {
+            float py = cr.y + cr.height * (1 - std::clamp((col[size_t(i)] - plo) / (phi - plo), 0.f, 1.f));
+            peakLabel({ec.x + 8, ec.y + 24, ec.width - 16, ec.height - 30}, cr.x + i, py, fmt("%.0f ", col[size_t(i)] * eu) + el, ecol);
+        }
     }
     Rectangle sc{x + leftW / 2 + 5, y2, leftW / 2 - 5, h2};
     panel(sc, SUB);
     text("SPEED", sc.x + 12, sc.y + 6, F::Small, DIM, 12);
-    if (!sm.speed.empty()) {
+    if (sm.speed.size() > 1) {
+        const float su = metric ? 3.6f : 2.236936f;
+        const char* sl = metric ? "km/h" : "mph";
         float hi = *std::max_element(sm.speed.begin(), sm.speed.end());
-        seriesChart({sc.x + 12, sc.y + 24, sc.width - 24, sc.height - 32}, sm.speed, SKY, 0, std::max(hi, 5.f) * 1.1f, true);
+        float avg = float(s.avgSpeedMps);
+        std::snprintf(b, sizeof b, "Avg %.1f  \xC2\xB7  Max %.1f %s", avg * su, hi * su, sl);
+        textRight(b, sc.x + sc.width - 12, sc.y + 6, F::Small, TEXT, 12);
+        Rectangle cr{sc.x + 12, sc.y + 50, sc.width - 24, sc.height - 58};
+        float phi = std::max(hi, 5.f) * 1.1f;
+        gridY(cr, 0, phi, su, "%.0f");
+        seriesChart(cr, sm.speed, SKY, 0, phi, true);
+        // average: dashed line with its value at the right
+        if (avg > 0) {
+            float ay = cr.y + cr.height * (1 - std::clamp(avg / phi, 0.f, 1.f));
+            for (float dx = cr.x; dx < cr.x + cr.width; dx += 10) DrawLineEx({dx, ay}, {std::min(dx + 5, cr.x + cr.width), ay}, 1.4f, ui::ink(130));
+            std::string al = "avg " + fmt("%.1f", avg * su);
+            Vector2 m = measure(al, F::Small, 12);
+            Rectangle ap{cr.x + cr.width - m.x - 12, ay - 9.5f, m.x + 12, 19};
+            DrawRectangleRounded(ap, 0.5f, 6, ui::ink(150));
+            text(al, ap.x + 6, ap.y + (19 - m.y) / 2, F::Small, WHITE, 12);
+        }
+        auto col = columns(sm.speed, int(cr.width));
+        for (int i : findPeaks(col, std::max(1.f, hi * 0.15f), 5, std::max(40, int(cr.width / 7)))) {
+            float py = cr.y + cr.height * (1 - std::clamp(col[size_t(i)] / phi, 0.f, 1.f));
+            peakLabel({sc.x + 8, sc.y + 24, sc.width - 16, sc.height - 30}, cr.x + i, py, fmt("%.1f", col[size_t(i)] * su), SKY);
+        }
     }
     float rx = x + leftW + 14, rw = w - leftW - 14, ry = y;
     Rectangle zr{rx, ry, rw, avail * 0.34f};
@@ -200,14 +331,14 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
     auto st = strava::status(db_);
     std::string ust = uploadState_.count(s.id) ? uploadState_[s.id] : "";
     if (s.stravaActivityId) {
-        if (button({ax, fy, 190, 44}, "View on Strava")) OpenURL(("https://www.strava.com/activities/" + std::to_string(*s.stravaActivityId)).c_str());
+        if (tintButton({ax, fy, 190, 44}, "View on Strava", STRAVA_ORANGE)) OpenURL(("https://www.strava.com/activities/" + std::to_string(*s.stravaActivityId)).c_str());
     } else if (ust == "uploading" || ust == "processing") {
-        button({ax, fy, 190, 44}, ust == "uploading" ? "Uploading..." : "Strava processing...", false, false);
+        tintButton({ax, fy, 190, 44}, ust == "uploading" ? "Uploading..." : "Strava processing...", STRAVA_ORANGE, false);
     } else if (st.connected) {
-        if (button({ax, fy, 190, 44}, "Upload to Strava")) stravaUpload(s.id, false);
-    } else if (button({ax, fy, 190, 44}, "Connect Strava...")) { page_ = PProfile; profileTab_ = 1; if (screen_ == Screen::Summary) screen_ = Screen::Home; }
+        if (tintButton({ax, fy, 190, 44}, "Upload to Strava", STRAVA_ORANGE)) stravaUpload(s.id, false);
+    } else if (tintButton({ax, fy, 190, 44}, "Connect Strava...", STRAVA_ORANGE)) { page_ = PProfile; profileTab_ = 1; if (screen_ == Screen::Summary) screen_ = Screen::Home; }
     ax += 202;
-    if (button({ax, fy, 150, 44}, "Export files")) {
+    if (tintButton({ax, fy, 150, 44}, "Export files", EXPORT_BLUE)) {
         std::time_t start = dates::parseRfc3339(s.startedAt).value_or(std::time(nullptr));
         std::string dir = exporter::saveRide(s, sm, start, s.name);
         savedDir_ = dir;
@@ -217,7 +348,7 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
     if (!savedDir_.empty() && button({ax, fy, 150, 44}, "Open folder")) OpenURL(("file://" + savedDir_).c_str());
     if (!savedDir_.empty()) ax += 162;
     if (!fresh) {
-        if (button({ax, fy, 150, 44}, deleteArm_ ? "Really delete?" : "Delete")) {
+        if (tintButton({ax, fy, 150, 44}, deleteArm_ ? "Really delete?" : "Delete", DELETE_RED)) {
             if (deleteArm_) {
                 db_.deleteRide(s.id);
                 refreshHistory();
@@ -243,18 +374,9 @@ void App::drawRideDetail(Rectangle r, RideRecord& rec, bool fresh) {
 void App::drawActivitiesPage(Rectangle r) {
     if (detail_) {
         panel(r, ui::PANEL);
-        Rectangle inner{r.x + 22, r.y + 62, r.width - 44, r.height - 74};
         if (button({r.x + 22, r.y + 14, 120, 36}, "< All rides")) { detail_.reset(); deleteArm_ = false; return; }
-        // notes
-        static std::string notesFor;
-        if (notesFor != detail_->summary.id) { notesFor = detail_->summary.id; notesBox_.text = detail_->summary.notes; }
-        textBox({r.x + 160, r.y + 14, r.width - 182 - 120, 36}, notesBox_, false, "Notes (how did it feel?)");
-        if (notesBox_.text != detail_->summary.notes && button({r.x + r.width - 132, r.y + 14, 110, 36}, "Save notes", true)) {
-            detail_->summary.notes = notesBox_.text;
-            db_.updateSummary(detail_->summary);
-            toast("Notes saved", GOOD);
-        }
-        drawRideDetail(inner, *detail_, false);
+        // the title sits at the top beside the back button; notes go under it (drawRideDetail)
+        drawRideDetail({r.x + 22, r.y + 14, r.width - 44, r.height - 26}, *detail_, false, 140);
         return;
     }
     panel(r, ui::PANEL);
@@ -283,6 +405,11 @@ void App::drawActivitiesPage(Rectangle r) {
     scrollUpdate(lr, actScroll_, content);
     ui::beginScissor({lr.x, lr.y, lr.width, lr.height});
     float yy = lr.y - actScroll_;
+    // delete straight from the list: the bin on a hovered row arms it, "Delete?" confirms
+    static std::string armedId;
+    std::string deleteId;
+    bool armClick = false;
+    const bool inList = CheckCollisionPointRec(ui::mouseLogical(), lr);
     if (rows.empty()) textWrapped("No rides yet. Rides you finish (and anything imported from CoreKick in Profile) appear here.", {x, y, w, 60}, F::Body, DIM, 17);
     for (auto& rw : rows) {
         float h = rw.header ? 40 : 58;
@@ -294,7 +421,10 @@ void App::drawActivitiesPage(Rectangle r) {
         } else {
             const RideSummary& rd = *rw.ride;
             Rectangle row{x, yy, w - 10, 52};
-            bool hv = hovered(row) && CheckCollisionPointRec(ui::mouseLogical(), lr);
+            bool hv = hovered(row) && inList;
+            bool armed = armedId == rd.id;
+            Rectangle del = armed ? Rectangle{row.x + row.width - 98, row.y + 10, 88, 32} : Rectangle{row.x + row.width - 44, row.y + 10, 32, 32};
+            bool overDel = (hv || armed) && hovered(del) && inList;
             DrawRectangleRounded(row, 0.2f, 6, hv ? ui::HOVER : ui::PANEL2);
             auto d = dates::localDate(rd.startedAt);
             if (d) {
@@ -310,18 +440,34 @@ void App::drawActivitiesPage(Rectangle r) {
             struct C { std::string v; const char* l; };
             C cols[] = {{fmtTime(rd.movingS), "time"}, {fmtDist(rd.distanceM, prof_.metric), "distance"}, {fmt("%.0f m", rd.elevationGainM), "climb"},
                         {fmt("%.0f W", rd.np), "NP"}, {fmt("%.0f", rd.tss), "TSS"}, {rd.avgHr ? fmt("%.0f", *rd.avgHr) : "--", "bpm"}};
-            float cx = row.x + row.width - 6 * 104 - 10;
+            float cx = row.x + row.width - 6 * 104 - 10 - 100;  // room for the delete control
             for (auto& c : cols) {
                 textRight(c.v, cx + 96, row.y + 8, F::Body, TEXT, 16);
                 textRight(c.l, cx + 96, row.y + 30, F::Small, FAINT, 11);
                 cx += 104;
             }
-            if (hv && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { selRide_ = rd.id; detail_ = db_.ride(rd.id); deleteArm_ = false; savedDir_.clear(); }
+            if (armed) {
+                if (tintButton(del, "Delete?", DELETE_RED, true, 13) && inList) deleteId = rd.id;
+            } else if (hv) {
+                if (overDel) DrawRectangleRounded(del, 0.3f, 6, withAlpha(DELETE_RED, 30));
+                trashIcon(del, overDel ? DELETE_RED : DIM);
+                if (overDel) SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
+                if (overDel && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { armedId = rd.id; armClick = true; }
+            }
+            if (hv && !overDel && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { selRide_ = rd.id; detail_ = db_.ride(rd.id); deleteArm_ = false; savedDir_.clear(); armedId.clear(); }
         }
         yy += h;
     }
     EndScissorMode();
     scrollBar(lr, actScroll_, content);
+    if (!deleteId.empty()) {  // after the loop: refreshHistory rebuilds rides_
+        db_.deleteRide(deleteId);
+        armedId.clear();
+        refreshHistory();
+        toast("Ride deleted");
+    } else if (!armClick && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsKeyPressed(KEY_ESCAPE))) {
+        armedId.clear();
+    }
 }
 
 // ------------------------------------------------------------------ stats

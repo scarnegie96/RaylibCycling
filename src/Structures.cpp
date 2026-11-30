@@ -562,20 +562,30 @@ void Renderer::updateStructures() {
         keep(0, int(i), M->roads[B.road].pts, B.i0, B.i1, [&] { return bridgeSubMesh(*M, B); });
         keep(2, int(i), M->roads[B.road].pts, B.i0, B.i1, [&] { return bridgeSteelMesh(*M, B); });
     }
+    updateSettlements(M);
 }
 
 void Renderer::drawStructures(bool sp, const Vector3& focus, float radius) {
     if (!structMap_) return;
     const Color concrete{152, 148, 140, 255};
     const Color ironSteel{88, 96, 106, 255};
+    // Untextured neutral greybox materials for Milestone 6 settlements, landmarks & signposts (ready for textures)
+    const Color wallMat{212, 208, 200, 255};
+    const Color roofMat{116, 118, 124, 255};
+    const Color stoneMat{166, 162, 154, 255};
+    const Color trimMat{96, 98, 104, 255};
     for (auto& [k, st] : structs_) {
         if (!st.mesh.vaoId) continue;
         bool near = sp ? (std::fabs(st.center.x - focus.x) < radius + st.radius && std::fabs(st.center.z - focus.z) < radius + st.radius)
-                       : Vector3Distance(st.center, cam_.position) - st.radius < 2400.f;
+                       : Vector3Distance(st.center, cam_.position) - st.radius < (k.first == 14 || k.first == 15 ? 9000.f : 2400.f) * viewScale_;
         if (!near) continue;
-        // concrete lining: the shaders' tunnel map keeps the daylight out, its lamps light it
         if (k.first == 1) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), {150, 149, 144, 255}, 0.8f, 0.12f, sp);
         else if (k.first == 2) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), ironSteel, 0.42f, 0.72f, sp, 0);
+        else if (k.first == 10) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), st.tint.a ? st.tint : wallMat, 0.85f, 0.08f, sp, 0);
+        else if (k.first == 11) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), st.tint.a ? st.tint : roofMat, 0.78f, 0.12f, sp, 0);
+        else if (k.first >= 14 && k.first <= 16) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), st.tint.a ? st.tint : stoneMat, 0.7f, 0.15f, sp, 0);
+        else if (k.first == 12) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), stoneMat, 0.88f, 0.08f, sp, 0);
+        else if (k.first == 13) drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), trimMat, 0.55f, 0.35f, sp, 0);
         else drawPart(st.mesh, MatrixIdentity(), MatrixIdentity(), concrete, 0.86f, 0.08f, sp, 3);
     }
     // no portal geometry: the terrain shader cuts the hillside to the tube's arch (World.cpp)

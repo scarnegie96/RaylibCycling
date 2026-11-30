@@ -41,5 +41,8 @@ double gearTargetPower(double cadenceRpm, int gearIdx, double wheelCircM, double
 // The trainer's own physics then does the rest (resistance rises with speed, like a real
 // bike) - no power target to chase, so no ERG feedback loop. Returns a fraction.
 double gearSimGrade(double grade, double k, double trainerSpeedMps, const Params& p);
+// rolling resistance of a road surface (wmap::RoadSurface: 0 asphalt, 1 cobble, 2 gravel, 3 dirt)
+// for a rider whose own (asphalt) Crr is baseCrr: the surface adds its extra drag on top
+double surfaceCrr(int surface, double baseCrr = 0.004);
 
 }  // namespace phys

@@ -1,5 +1,5 @@
 #pragma once
-// Procedural vegetation: trees (six species, two variants each) and bushes grown with an
+// Procedural vegetation: trees (ten species, two variants each) and bushes grown with an
 // ez-tree port, at a near (full) and far (fewer, bigger leaf clumps, no twigs) level of
 // detail, plus faceted rocks.
 #include <cstdint>
@@ -8,7 +8,9 @@
 
 namespace trees {
 
-enum Species { Oak, Beech, Birch, Poplar, Spruce, Pine, SPECIES };
+// (Palm, Cypress, Acacia and Cactus: the warm coasts, Mediterranean hills, savanna and desert of
+// Endless Watopia's island worlds)
+enum Species { Oak, Beech, Birch, Poplar, Spruce, Pine, Palm, Cypress, Acacia, Cactus, SPECIES };
 constexpr int VARIANTS = 2;
 constexpr int TYPES = SPECIES * VARIANTS;
 
@@ -32,6 +34,8 @@ Mesh buildRock(int i);              // chunky faceted boulder, ~1 m, base at y =
 int pickType(float altitude01, float forest, float r1, float r2);
 // generated worlds: the biome gives the share of conifers; broadleaves by altitude
 int pickTypeWorld(float altitude01, float conifer, float r1, float r2);
+// and with the warm-country species: shares of palm, cypress, acacia and cactus at the spot
+int pickTypeWarm(float altitude01, float conifer, float palm, float cypress, float acacia, float cactus, float r1, float r2);
 bool isConifer(int type);
 
 }  // namespace trees

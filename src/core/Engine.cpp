@@ -227,6 +227,15 @@ void RideEngine::appendRoutePoints(const std::vector<RoutePoint>& pts) {
     forceCmd_ = true;
 }
 
+void RideEngine::replaceRouteTail(double fromD, const std::vector<RoutePoint>& pts) {
+    Route r = setup_.route;
+    while (!r.points.empty() && r.points.back().d > fromD + 1e-6) r.points.pop_back();
+    for (const auto& p : pts)
+        if (r.points.empty() || p.d > r.points.back().d + 1e-6) r.points.push_back(p);
+    setRoute(r);
+    forceCmd_ = true;
+}
+
 void RideEngine::addSector(const SectorSpec& spec) {
     double len = route_.length;
     double lapD = lapDistance();
@@ -842,4 +851,11 @@ RideRecord RideEngine::finish(const std::string& endedAt, const std::string& id)
     s.simulated = setup_.simulated;
     rec.samples = samples_;
     return rec;
+}
+
+void RideEngine::setSurface(int surface) {
+    if (surface == surface_) return;
+    surface_ = surface;
+    params_.crr = phys::surfaceCrr(surface, profile_.crr);
+    forceCmd_ = true;   // a smart trainer in SIM mode gets the new Crr
 }

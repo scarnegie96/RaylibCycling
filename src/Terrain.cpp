@@ -176,6 +176,25 @@ struct Field::Impl {
         s.conifer = std::clamp(mix({0.12f, 0.3f, 0.92f, 0.88f, 0.25f, 0.f, 0.3f, 0.f, 0.3f, 0.15f}), 0.f, 1.f);
         s.geology = std::clamp(0.55f + 0.45f * b[Alpine] + 0.25f * b[Scrub] + 0.3f * b[Savanna] - 0.65f * b[Badlands] - 0.3f * b[Dunes], 0.f, 1.f);
         s.arid = std::clamp(b[Badlands] + 0.7f * b[Dunes] + 0.3f * b[Scrub] + 0.25f * b[Savanna] + 0.2f * b[Steppe], 0.f, 1.f);
+        // the warm-country trees: palms by warm shores and in tropical bays, cypress on
+        // Mediterranean hills and roadsides, acacias on the savanna, cacti in the desert
+        {
+            float coast = W->hasOcean ? W->coastDistance(x, z) : 1e4f;
+            float warm = sstep(12.f, 18.f, w.temp);
+            s.palm = std::clamp(warm * (1.f - sstep(150.f, 700.f, coast)) * (0.4f + 0.6f * w.moist) + 0.5f * b[Savanna] * sstep(20.f, 24.f, w.temp), 0.f, 0.85f);
+            s.cypress = std::clamp(0.7f * b[Scrub] * sstep(9.f, 14.f, w.temp) + (W->params.climate == ClimateMediterranean ? 0.25f : 0.f), 0.f, 0.6f);
+            s.acacia = std::clamp(1.1f * b[Savanna] + 0.5f * b[Steppe] * warm, 0.f, 0.8f);
+            s.cactus = std::clamp(1.3f * (b[Dunes] + b[Badlands]) * sstep(10.f, 16.f, w.temp) * (1.f - w.moist), 0.f, 0.9f);
+            // a little woodland where only cacti and acacias would grow: they need it to show up at all
+            s.trees = std::max(s.trees, 0.06f * (s.cactus + s.acacia) * (1.f - w.sand));
+        }
+        if (W->hasOcean) {   // nothing grows under the sea; beaches are bare sand
+            float above = w.h - W->seaLevel;
+            s.trees *= sstep(1.2f, 4.f, above) * (1.f - 0.8f * w.sand);
+            s.shrubs *= sstep(0.6f, 2.5f, above);
+            s.grass *= sstep(0.4f, 1.6f, above);
+            if (above < 0.f) s.rocks *= 0.3f;
+        }
         return s;
     }
 
@@ -940,21 +959,57 @@ void Field::lakeCellsIn(float x0, float z0, float x1, float z1, std::vector<Lake
     const wmap::Map* W = d_->W;
     if (!W) return;
     const int n = W->n;
-    int i0 = std::max(0, int(std::floor((x0 - W->x0) / W->cell))), i1 = std::min(n - 1, int(std::ceil((x1 - W->x0) / W->cell)));
-    int k0 = std::max(0, int(std::floor((z0 - W->z0) / W->cell))), k1 = std::min(n - 1, int(std::ceil((z1 - W->z0) / W->cell)));
-    for (int k = k0; k <= k1; ++k)
-        for (int i = i0; i <= i1; ++i) {
-            float cx = W->x0 + i * W->cell, cz = W->z0 + k * W->cell;
-            if (cx < x0 || cx >= x1 || cz < z0 || cz >= z1) continue;   // each cell belongs to one chunk
+    // Coarsen flat lake sheets to ~20 m blocks: FS_WATER clips the exact shoreline per-pixel from
+    // the scene depth buffer, so 20 m quads produce identical smooth shores with up to 16x fewer vertices.
+    const int step = std::max(1, int(std::round(20.f / std::max(1.f, W->cell))));
+    int i0 = std::max(0, int(std::floor((x0 - W->x0) / W->cell)) / step * step);
+    int i1 = std::min(n - 1, int(std::ceil((x1 - W->x0) / W->cell)));
+    int k0 = std::max(0, int(std::floor((z0 - W->z0) / W->cell)) / step * step);
+    int k1 = std::min(n - 1, int(std::ceil((z1 - W->z0) / W->cell)));
+    const float bSize = W->cell * step;
+    for (int k = k0; k <= k1; k += step)
+        for (int i = i0; i <= i1; i += step) {
+            float cx = W->x0 + (i + 0.5f * (step - 1)) * W->cell;
+            float cz = W->z0 + (k + 0.5f * (step - 1)) * W->cell;
+            if (cx < x0 || cx >= x1 || cz < z0 || cz >= z1) continue;   // each block belongs to one chunk
             float lvl = -1e9f;
-            for (int dk = -2; dk <= 2; ++dk)
-                for (int di = -2; di <= 2; ++di) {
+            float minH = 1e9f;
+            for (int dk = -1; dk <= step; ++dk)
+                for (int di = -1; di <= step; ++di) {
                     int a = std::clamp(i + di, 0, n - 1), b = std::clamp(k + dk, 0, n - 1);
+                    minH = std::min(minH, W->grid(a, b));
                     int l = W->lakeId[size_t(b) * n + a];
                     if (l >= 0 && !W->lakes[l].playa) lvl = std::max(lvl, W->lakes[l].level);
                 }
-            if (lvl > -1e8f && W->grid(i, k) < lvl + 8.f) out.push_back({cx, cz, W->cell, lvl});
+            if (lvl > -1e8f && minH < lvl + 5.f) out.push_back({cx, cz, bSize, lvl});
         }
+    // the sea: wherever the ground dips under it near open water, in the map and out to the horizon
+    if (W->hasOcean) {
+        const float mx0 = W->x0 + W->cell, mz0 = W->z0 + W->cell, mx1 = W->x0 + (W->n - 2) * W->cell, mz1 = W->z0 + (W->n - 2) * W->cell;
+        auto outsideAll = [&](float ax, float az, float bx, float bz) { return bx <= mx0 || ax >= mx1 || bz <= mz0 || az >= mz1; };
+        // open sea beyond the map: 160 m sheets (each belongs to the chunk holding its centre)
+        const float BO = 160.f;
+        for (float z = std::floor(z0 / BO) * BO; z < z1; z += BO)
+            for (float x = std::floor(x0 / BO) * BO; x < x1; x += BO) {
+                float cx = x + 0.5f * BO, cz = z + 0.5f * BO;
+                if (cx < x0 || cx >= x1 || cz < z0 || cz >= z1 || !outsideAll(x, z, x + BO, z + BO)) continue;
+                out.push_back({cx, cz, BO + 0.6f, W->seaLevel, true});
+            }
+        // in (and at the edge of) the map: 40 m sheets where the ground is under or near the sea
+        const float B = 40.f;
+        for (float z = std::floor(z0 / B) * B; z < z1; z += B)
+            for (float x = std::floor(x0 / B) * B; x < x1; x += B) {
+                float cx = x + 0.5f * B, cz = z + 0.5f * B;
+                if (cx < x0 || cx >= x1 || cz < z0 || cz >= z1) continue;
+                float bx = std::floor(x / BO) * BO, bz = std::floor(z / BO) * BO;
+                if (outsideAll(bx, bz, bx + BO, bz + BO)) continue;   // (covered by a big sheet)
+                float lo = 1e9f;
+                for (int q = 0; q < 9; ++q) lo = std::min(lo, W->height(x + B * 0.5f * (q % 3), z + B * 0.5f * (q / 3)));
+                if (lo > W->seaLevel + 1.5f) continue;
+                if (W->inside(cx, cz) && W->coastDistance(cx, cz) > 120.f) continue;   // (an inland hollow is not the sea)
+                out.push_back({cx, cz, B + 0.6f, W->seaLevel, true});
+            }
+    }
 }
 
 void Field::waterIn(float x0, float z0, float x1, float z1, std::vector<Waterway>& ways, std::vector<LakeShape>& lakes) const {
@@ -972,7 +1027,8 @@ void Field::waterIn(float x0, float z0, float x1, float z1, std::vector<Waterway
                     const auto& a = R.pts[r.b];
                     const auto& b = R.pts[r.b + 1];
                     float mx = 0.5f * (a.x + b.x), mz = 0.5f * (a.z + b.z);
-                    if (mx < x0 - 1 || mx >= x1 + 1 || mz < z0 - 1 || mz >= z1 + 1) continue;
+                    float pad = std::max(a.half, b.half) + 6.f;
+                    if (mx < x0 - pad || mx >= x1 + pad || mz < z0 - pad || mz >= z1 + pad) continue;
                     auto [sp, fresh] = span.try_emplace(r.a, r.b, r.b);
                     if (!fresh) { sp->second.first = std::min(sp->second.first, r.b); sp->second.second = std::max(sp->second.second, r.b); }
                 }
